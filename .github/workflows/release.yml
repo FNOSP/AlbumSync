@@ -39,13 +39,17 @@ jobs:
           }
           Write-Host "版本校验通过: $actual"
 
-      - name: fnpack 打包
+      - name: fnpack 打包（无签名调试包）
         shell: pwsh
         run: |
-          .\tools\fnpack.exe build -d .
+          # 2026-12-13：CI 无开发者证书，fnpack 1.3.4 build 默认签名会失败
+          # （Packing failed. Developer certificate is not configured.）。
+          # 签名私钥只留本地（铁律：绝不入仓库/CI），CI 产出 --nosign 调试包；
+          # 正式签名包由本地 tools/build_fpk.py 签名后上传 Release。
+          .\tools\fnpack.exe build --nosign -d .
           $fpk = Get-ChildItem -Path *.fpk | Select-Object -First 1
           if (-not $fpk) { Write-Error "未生成 fpk"; exit 1 }
-          Write-Host "产出: $($fpk.Name)（$($fpk.Length) bytes）"
+          Write-Host "产出: $($fpk.Name)（$($fpk.Length) bytes）[未签名调试包]"
           "FPK_NAME=$($fpk.Name)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: 上传 artifact（调试留档，7 天）
@@ -55,21 +59,7 @@ jobs:
           path: '*.fpk'
           retention-days: 7
 
-      - name: 创建/更新 Release 并上传 fpk
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
-          $fpk = $env:FPK_NAME
-          $notes = git tag -l --format='%(contents)' $tag
-          if ([string]::IsNullOrWhiteSpace($notes)) { $notes = "Release $tag" }
-          $notes | Out-File -FilePath notes.txt -Encoding utf8
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $fpk --clobber
-            Write-Host "已更新现有 Release $tag（fpk --clobber 覆盖）"
-          } else {
-            gh release create $tag $fpk --title $tag --notes-file notes.txt
-            Write-Host "已创建 Release $tag"
-          }
+      # 2026-12-13：移除"创建/更新 Release 并上传 fpk"步骤——
+      # CI 产出的是 --nosign 未签名调试包，若 --clobber 上传会覆盖本地签名的正式包
+      # （用户下载到未签名包会弹签名风险警告）。正式发布链路 = 本地 tools/build_fpk.py
+      # 签名 → 部署真机验证 → 上传 Release（人工/API），CI 不再触碰 Release 资产。
