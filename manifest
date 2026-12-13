@@ -1,5 +1,5 @@
 appname                    = AlbumSync
-version                    = 0.3.36
+version                    = 0.3.45
 display_name               = 相册同步
 desc                       = """多云相册备份到飞牛 NAS。支持多账号：同一平台可添加多个账号，各自独立管理相册选择、存储目录、调度与登录态，账号间完全隔离、互不干扰，配置保存按账号热生效。华为云空间支持两种登录：浏览器会话 cURL 导入（免密码）与账号密码登录（短信/邮箱二次验证码在网页提交，信任设备后静默重登）。小米云相册（i.mi.com）支持浏览器 cookie 导入（免密码，不支持自动重登）。iCloud 云相册支持 Apple ID/密码登录、双重认证/两步验证及国际区/中国区。同步能力：按相册/文件类型/时间范围过滤、增量下载、目录结构模板、删除镜像策略、并发与限速、cron 定时同步、dry-run 预览、Webhook 通知。账号密码使用机器密钥加密落盘（config 仅存密文），并支持口令加密的凭据备份导出/导入（.asbak，可在全局设置中配置备份目录）。内置 Web 管理界面（账号管理/状态总览/全局设置/单账号工作区）。华为/小米同步引擎基于上游开源项目 hwcloudpd；iCloud 协议复用随包 vendor 的 icloud_photos_downloader 及其纯 Python 依赖，无需 venv/pip 或 NAS 额外安装。开源地址：https://github.com/tuber0613/hwcloudpd"""
 platform                   = x86
@@ -16,6 +16,37 @@ checkport                  = false
 install_dep_apps           = python311
 disable_authorization_path = false
 changelog                  = """
+- 0.3.45 方案1：移除 wizard/uninstall（实测其会阻断 CLI 卸载，10030 强制 Web UI，与自动部署
+  互斥）；"卸载重装丢授权"提示改放状态总览页常驻"卸载须知"；deploy.py 卸载失败即中止
+  （不再静默继续造成假部署成功），识别 10030 给出向导指引。
+- 0.3.44 捐赠入口（T53）：首页 header 新增「不要点」按钮（彩蛋），点开弹窗展示微信/支付宝
+  收款码与捐赠说明——捐赠请备注飞牛论坛昵称，更新时按捐赠金额公布支持者名次（仅昵称，不展示
+  金额），内置捐赠榜（虚位以待）。新增 14 项测试，全量 390 项。
+- 0.3.43 卸载提示：新增 wizard/uninstall 卸载向导，用官方 type:"tips" 字段在 fnOS 卸载弹窗提示
+  "卸载重装会重置应用身份、导致应用中心目录授权失效，需重装后到应用设置→访问权限重新授权；
+  登录态/配置/照片保留"。基于实测：uninstall 删除 app 记录、reinstall 分配新 app_id，
+  授权表挂旧 id 成孤儿。
+- 0.3.42 升级安装验证（无功能变更，确认 CLI install-fpk 无升级能力）：
+- 0.3.41 应用内纯选择 + 授权失效引导（T52）：目录输入框（账号设置/向导）由手输文本改为下拉菜单，
+  只从应用中心授权目录/已登记目录中选择、禁手写；应用内移除所有删除按钮（弹窗/全局设置只读），
+  取消授权改为文字引导去 fnOS 应用中心→访问权限；新增授权失效实时检测（realpath+commonpath 三态判定），
+  失效账号首页卡片/状态总览标"同步目录不可用"；**失效账号自动暂停同步（保留登录态）**、异常日志停止增长，
+  授权恢复后仅对自动暂停的账号自动恢复（用户手动停用的不误恢复）；新增 4 个测试文件，全量 371 项
+- 0.3.40 授权目录实时读取（T49）：新增 fnOS 官方开放 API 客户端（apiscope socket + TRIM_API_TOKEN，
+  只读查询 getUserAccessibleFolders/getSharedAccessibleFolders），应用中心授权目录无需重启/无需
+  手动登记即进下拉（标"已授权"）；授权目录纳入 T48 边界白名单允许根；目录弹窗新增"移除"按钮
+  只删应用内 custom 清单、绝不动应用中心授权（刷新后可再次加入）；修内联 onclick 引号隐患
+  （改 data-path + 事件委托）；config/resource 声明 trim.file.userAccess/sharedAccess scope。
+  新增 3 个测试文件共 32 项，全量 354 项。
+- 0.3.39 目录 API 越界修复（T48）：新增统一边界函数 resolve_storage_dir（strip→isabs→
+  realpath→commonpath 白名单，允许根 = /vol* 卷 + TRIM_DATA_SHARE_PATHS + 已登记目录，
+  禁 startswith 前缀判断），五个入库入口全部接入；探测与入库同源（修前导空格不一致）；
+  越界目录返回 out_of_bounds 且拒绝写入 config；POST /api/photos_dirs/custom 补管理员
+  校验（普通网关用户不得改全局清单）。下拉枚举链路（probe_photos_dirs）不受影响，
+  「应用中心授权→下拉展示」保持可用。新增 22 项单测
+- 0.3.38 重新签名部署验证：对 0.3.37 功能做完整回归验证，无行为变更
+- 0.3.37 签名构建：fnpack 打包工具升级至 1.3.4，启用开发者证书对 .fpk 签名
+  （产物含 META-INF 签名信息）；功能与 0.3.36 一致，无行为变更
 - 0.3.36 去端口化（测试环境安全策略）：服务不再监听任何 TCP 端口——manifest 移除
   service_port 并置 checkport=false（存活判定回落到进程状态），server.py 部署模式
   仅监听 Unix socket（app.sock，fnOS 网关 nginx 经 gatewaySocket 代理全部流量，

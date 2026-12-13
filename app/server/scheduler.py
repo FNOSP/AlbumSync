@@ -36,10 +36,13 @@ from app_runtime import (
     derive_photos_dir,
     generate_account_id,
     migrate_config_v1_to_v2,
+    resolve_storage_dir,
     validate_account,
     validate_settings,
 )
 import backup as backup_pkg
+import fnos_openapi
+from fnos_openapi import query_authorized_dirs
 from identity import Requestor, current_requestor
 
 logger = logging.getLogger("albumsync.scheduler")
@@ -62,6 +65,9 @@ class SchedulerManager:
             self.app_config.migrate_encrypt_passwords()
         except Exception:
             logger.exception("明文密码加密迁移失败（配置保持原样）")
+        # T52.2：授权目录判定缓存（前端轮询频繁，避免每次都调官方 API）
+        self._auth_roots_cache: tuple[float, list[str], bool] | None = None  # (ts, roots, query_ok)
+        self._AUTH_ROOTS_TTL = 30.0
         self.started_at = time.time()
         self.sync_gate = threading.Lock()  # 全局串行闸门（跨账号同步排队）
         self._lock = threading.RLock()
@@ -183,26 +189,105 @@ class SchedulerManager:
 
     # ---------- 账号 CRUD ----------
 
+    def _cached_auth_roots(self) -> tuple[list[str], bool]:
+        """T52.2：带 30s TTL 缓存的授权根清单，返回 (roots, query_ok)。
+
+        query_ok=False 表示官方 API 调用失败——此时判定应走"未知态"，不能误报失效。
+        """
+        now = time.time()
+        if self._auth_roots_cache and now - self._auth_roots_cache[0] < self._AUTH_ROOTS_TTL:
+            return self._auth_roots_cache[1], self._auth_roots_cache[2]
+        try:
+            roots, ok = fnos_openapi._query_authorized_with_status()
+        except Exception as exc:
+            logger.warning("query authorized roots failed: %s", exc)
+            roots, ok = [], False
+        self._auth_roots_cache = (now, roots, ok)
+        return roots, ok
+
+    def invalidate_auth_roots_cache(self) -> None:
+        """授权变更时主动失效缓存（T52.2b 恢复检测用）。"""
+        self._auth_roots_cache = None
+
+    def _reconcile_auth_pause(self, cfg: dict[str, Any]) -> bool:
+        """T52.2a/b/c：按授权有效性自动暂停/恢复账号同步（保留登录态）。
+
+        - 授权失效（state=invalid）→ 停用账号（set_account_enabled 只停 daemon、不删 auth），
+          并写 auth_paused_by_dir=True 标记，与用户手动停用区分。
+        - 授权恢复且带该标记 → 自动恢复启用并清标记。
+        - 用户手动停用的账号（无标记）绝不自动恢复。
+        - API 失败（unknown）→ 什么都不做，避免误判。
+        返回是否有配置变更（供调用方决定是否记录）。
+        """
+        auth_roots, auth_query_ok = self._cached_auth_roots()
+        if not auth_query_ok:
+            return False  # 未知态：不动任何账号，避免误停/误启
+        changed = False
+        for account in list(cfg["accounts"]):
+            aid = account["id"]
+            pd = str(account.get("photos_dir") or "").strip()
+            verdict = fnos_openapi.check_dir_against_roots(
+                pd, auth_roots, default_pkgvar=str(self.pkgvar))
+            state = verdict["state"]
+            paused_flag = bool(account.get("auth_paused_by_dir"))
+
+            action = None
+            if state == "invalid" and not paused_flag:
+                # T52.2a：授权失效 → 自动暂停（即使当前已 enabled=False 也只补标记）
+                account["auth_paused_by_dir"] = True
+                if account.get("enabled", True):
+                    account["enabled"] = False
+                    action = "auto-paused: authorized dir revoked (login state kept)"
+                else:
+                    action = "marked auth-paused (already disabled)"
+                changed = True
+            elif state != "invalid" and paused_flag:
+                # T52.2b：授权恢复 → 仅自动恢复"因授权失效被暂停"的账号
+                account["auth_paused_by_dir"] = False
+                account["enabled"] = True
+                action = "auto-resumed: authorized dir restored"
+                changed = True
+            if action:
+                # 关键：先落盘再热重载——_hot_reload_account 内部会重新 _load_cfg()，
+                # 不 persist 的话它会读到旧 enabled，暂停/恢复不生效。
+                self._persist(cfg)
+                self._hot_reload_account(aid)
+                logger.info("account %s %s", aid, action)
+        return changed
+
     def list_accounts(self) -> list[dict[str, Any]]:
         """账号列表（脱敏摘要，附运行状态；按请求者身份过滤，T30.4）。"""
         with self._lock:
-            cfg = self._load_cfg()
+            # T52.2a/b/c：先按授权有效性自动暂停/恢复（幂等，仅变化时才写）
+            self._reconcile_auth_pause(self._load_cfg())
+            cfg = self._load_cfg()  # 重读（enabled/marker 可能被改）
             visible_ids = {a["id"] for a in self._visible_accounts(cfg)}
+            # T52.2：批量拉一次授权根清单（TTL 缓存），对每个账号纯判定，避免 N 次 API
+            auth_roots, auth_query_ok = self._cached_auth_roots()
             items = []
             for account in cfg["accounts"]:
                 if account["id"] not in visible_ids:
                     continue
                 rt = self._runtimes.get(account["id"])
                 if rt is not None:
-                    items.append(rt.summary())
+                    item = rt.summary()
                 else:
-                    items.append({
+                    item = {
                         "id": account["id"], "name": account.get("name") or account["id"],
                         "platform": account.get("platform"), "enabled": account.get("enabled", True),
                         "username": account.get("username") or "",
                         "daemon_running": False, "ok": None, "auth_valid": None,
                         "last_sync_at": None, "last_error": "",
-                    })
+                    }
+                # T52.2：附加 photos_dir_valid 三态（true/false/None 未知）
+                pd = str(account.get("photos_dir") or "").strip()
+                if not auth_query_ok:
+                    item["photos_dir_valid"] = None  # API 失败 → 未知，前端不误报
+                else:
+                    verdict = fnos_openapi.check_dir_against_roots(
+                        pd, auth_roots, default_pkgvar=str(self.pkgvar))
+                    item["photos_dir_valid"] = verdict["authorized"]
+                items.append(item)
             return items
 
     @staticmethod
@@ -495,6 +580,20 @@ class SchedulerManager:
                     custom_set.add(ps)
                     candidates.append(ps)
 
+        # 0.5) T49.5 应用中心授权的目录（官方 API 实时查询，问题1修复核心）：
+        #      用户在应用中心授权后无需手动登记、无需重启，下拉即时可见。
+        #      只读展示——API 失败/未声明 scope 时静默降级，回退到其余探测路径。
+        authorized_set: set[str] = set()
+        try:
+            for item in query_authorized_dirs():
+                ap = item.get("path")
+                if isinstance(ap, str) and ap.strip():
+                    ap = ap.strip()
+                    authorized_set.add(ap)
+                    candidates.append(ap)
+        except Exception as exc:  # 防御性：绝不让 API 异常影响下拉
+            logger.warning("query_authorized_dirs failed in probe_photos_dirs: %s", exc)
+
         # 1) 官方 data-share 目录（config/resource 声明，环境变量由 fnOS 注入）
         env_paths = os.environ.get("TRIM_DATA_SHARE_PATHS", "")
         for part in re.split(r"[;:]", env_paths):
@@ -541,24 +640,33 @@ class SchedulerManager:
                 "readable": os.access(path, os.R_OK),
                 "writable": os.access(path, os.W_OK),
                 "custom": path in custom_set,
+                "authorized": path in authorized_set,  # T49.5 应用中心授权来源标记
             })
         # 可写目录排前，其余按路径排序
         result.sort(key=lambda item: (not item["writable"], item["path"]))
         return result
 
     def probe_single_dir(self, path: str) -> dict[str, Any]:
-        """探测单个目录的当前访问权限（供前端对用户手输路径实时校验）。"""
-        p = os.path.normpath(str(path or "").strip())  # 尾斜杠等归一，避免同目录重复登记
-        if not p or not os.path.isabs(p):
-            return {"path": p, "exists": False, "readable": False,
-                    "writable": False, "registered": False, "error": "需为绝对路径"}
-        registered = p in (self.get_settings().get("custom_photos_dirs") or [])
+        """探测单个目录的当前访问权限（供前端对用户手输路径实时校验）。
+
+        T48.6：探测与入库同源——统一走 resolve_storage_dir（realpath + /vol* 白名单），
+        越界目录返回 out_of_bounds=True 且 writable=False，前端据此禁用选择。
+        """
+        raw = str(path or "").strip()
+        registered_list = self.get_settings().get("custom_photos_dirs") or []
+        p, err = resolve_storage_dir(raw, extra_roots=registered_list)
+        if err:
+            return {"path": raw, "exists": False, "readable": False,
+                    "writable": False, "registered": False,
+                    "out_of_bounds": "越界" in err, "error": err}
+        registered = p in registered_list
         return {
             "path": p,
             "exists": os.path.isdir(p),
             "readable": os.access(p, os.R_OK),
             "writable": os.access(p, os.W_OK),
             "registered": registered,
+            "out_of_bounds": False,
         }
 
     def add_custom_photos_dir(self, path: str) -> dict[str, Any]:
@@ -566,8 +674,16 @@ class SchedulerManager:
 
         仅写 config.json 的 settings.custom_photos_dirs 单字段、不重建运行时。
         """
+        # T48.7：全局目录清单属共享配置，普通网关用户不得修改（防跨用户污染）。
+        # admin / socket 直连（sees_all=True）/ daemon 系统身份放行。
+        if not current_requestor().sees_all:
+            return {"status": "error",
+                    "message": "无权限修改全局目录清单（需管理员或本机访问）"}
         probe = self.probe_single_dir(path)
         p = probe["path"]
+        if probe.get("out_of_bounds"):
+            # T48.6：越界目录（如 /tmp）直接拒绝，不写 config
+            return {"status": "error", "message": probe.get("error") or f"目录越界: {p}"}
         if not probe["exists"]:
             return {"status": "error", "message": f"目录不存在: {p}"}
         if not probe["writable"]:

@@ -19,6 +19,10 @@ header{display:flex;align-items:center;gap:12px;padding:10px 4px 14px}
 header img{width:34px;height:34px;border-radius:8px}
 header h1{font-size:18px;font-weight:600}
 header .ver{color:var(--muted);font-size:12px}
+.btn-donate{font-size:12px;padding:3px 10px;line-height:1.5;border:1px dashed var(--border);
+  border-radius:6px;background:transparent;color:var(--muted,#666);cursor:pointer;flex-shrink:0;
+  transition:all .15s}
+.btn-donate:hover{border-color:var(--accent);color:var(--accent);border-style:solid}
 nav{display:flex;gap:4px;background:var(--card);border:1px solid var(--border);
   border-radius:var(--radius);padding:4px;box-shadow:var(--shadow);margin-bottom:16px;overflow-x:auto}
 nav button{flex:1;border:0;background:transparent;padding:9px 14px;border-radius:7px;cursor:pointer;
@@ -215,6 +219,8 @@ pre.logs{background:#141822;color:#d6e2f0;border-radius:8px;padding:12px;font-si
       </span>
       <span id="me-badge" class="badge" style="display:none"></span>
       <span id="auth-badge" class="badge err">加载中</span>
+      <button type="button" id="btn-donate" class="btn-donate" onclick="openDonateModal()"
+        title="都说了不要点……好吧，点都点了">不要点</button>
     </div>
   </header>
 
@@ -348,7 +354,7 @@ pre.logs{background:#141822;color:#d6e2f0;border-radius:8px;padding:12px;font-si
     <div class="card">
       <h2>存储与目录</h2>
       <div class="form-grid">
-        <div class="field full"><label>照片存储目录（绝对路径）</label><div class="cron-row"><input type="text" id="f-photos_dir" placeholder="/vol1/1000/photos" oninput="probePhotosDir(this.value); checkSharedPhotosDir(curId(), this.value, 'pd-shared')"><button class="btn" type="button" onclick="openPhotosDirPicker()">可选目录…</button></div>
+        <div class="field full"><label>照片存储目录（从已授权目录中选择）</label><div class="cron-row"><select id="f-photos_dir" onchange="probePhotosDir(this.value); checkSharedPhotosDir(curId(), this.value, 'pd-shared')"><option value="">加载中…</option></select><button class="btn" type="button" onclick="openPhotosDirPicker()">浏览目录…</button></div>
           <span class="tip" id="pd-probe"></span>
           <div id="pd-shared" style="margin-top:4px"></div>
           <span class="tip">需为 NAS 上已存在的目录绝对路径（fnOS 不会自动创建共享目录）。推荐先在 fnOS 文件管理器创建共享目录并确认应用有写权限，再填其路径（如 /vol1/1000/photo）；留空则用应用数据目录下 photos/</span></div>
@@ -777,7 +783,7 @@ async function loadConfig(notify) {
     mod.renderSettingsCred(credMount, id);
     if (mod.onConfigLoaded) mod.onConfigLoaded(c);
   }
-  $("f-photos_dir").value = c.photos_dir || "";
+  fillPhotosDirSelect("f-photos_dir", c.photos_dir || "");  // T52.4 下拉填充
   probePhotosDir(c.photos_dir || "");
   checkSharedPhotosDir(id, c.photos_dir || "", "pd-shared");
   $("f-folder_structure").value = c.folder_structure || "";
@@ -868,6 +874,50 @@ async function saveConfig() {
 
 let _pdCtx = { input: "f-photos_dir", probe: "pd-probe" };
 
+/* ---------- 捐赠弹窗（T53）：名字叫「不要点」的按钮，点开后放收款码 ---------- */
+// 捐赠榜：每次发版手工更新（仅昵称，按名次排序；**不写金额**，只体现排名）。
+// 维护说明：收到捐赠后，按金额从高到低把昵称插入/调整到数组对应位置即可。
+const DONATE_RANKING = [
+  // 例：["牛油果的粉丝"]，首个捐赠者将占据榜首
+];
+
+function donateRankingHtml() {
+  if (!DONATE_RANKING.length) {
+    return '<div class="tip" style="margin-top:6px">🥇 榜单虚位以待——第一片面包会是谁？</div>';
+  }
+  const medals = ["🥇", "🥈", "🥉"];
+  return `<div style="margin-top:10px;text-align:left">${DONATE_RANKING.map((nick, i) =>
+    `<div style="padding:3px 0;font-size:13.5px">${medals[i] || "🏅"} 第 ${i + 1} 名 · ${esc(nick)}</div>`
+  ).join("")}</div>`;
+}
+
+function openDonateModal() {
+  closeModal2();  // 兜底：先关可能存在的次级弹窗，避免叠加
+  $("modal2-body").innerHTML =
+    `<h3>☕ 请牛油果喝杯咖啡</h3>
+     <div style="text-align:center">
+       <div class="tip" style="margin-bottom:10px">本应用完全免费开源。如果它帮到了你，
+         可以请作者喝杯咖啡 ☕ 支持持续更新。</div>
+       <div style="display:flex;gap:14px;justify-content:center;flex-wrap:wrap">
+         <figure style="margin:0;max-width:220px">
+           <img src="./images/donate-wechat.png" alt="微信收款码" style="width:100%;border-radius:10px;border:1px solid var(--border)">
+           <figcaption class="tip" style="margin-top:4px">微信收款码</figcaption>
+         </figure>
+         <figure style="margin:0;max-width:220px">
+           <img src="./images/donate-alipay.jpg" alt="支付宝收款码" style="width:100%;border-radius:10px;border:1px solid var(--border)">
+           <figcaption class="tip" style="margin-top:4px">支付宝收款码</figcaption>
+         </figure>
+       </div>
+       <div class="banner warn" style="margin-top:12px;text-align:left">
+         💡 捐赠时请<strong>备注您的飞牛论坛昵称</strong>——每次应用更新时，会按捐赠金额公布支持者名次
+         （仅展示昵称与排名，不展示具体金额）。
+       </div>
+       <div style="margin-top:8px;text-align:left"><b style="font-size:13.5px">🏆 捐赠榜</b>${donateRankingHtml()}</div>
+     </div>
+     <div class="actions"><button class="btn" onclick="closeModal2()">关闭</button></div>`;
+  $("overlay2").classList.add("show");
+}
+
 async function openPhotosDirPicker(inputId, probeId) {
   _pdCtx = { input: inputId || "f-photos_dir", probe: probeId || "pd-probe" };
   // 第二层弹窗：向导/表单 DOM 保持存活，选择后回填输入框
@@ -886,7 +936,7 @@ async function loadPhotosDirs() {
   const box = $("pd-list");
   if (!box) return;
   box.innerHTML = '<div class="tip">探测中…</div>';
-  const hint = '<div class="tip" style="margin-top:8px">找不到目标目录？在 fnOS「系统设置→应用→相册同步→应用设置→访问权限」中添加后（授权立即生效，无需重启）点「刷新」。</div>';
+  const hint = '<div class="tip" style="margin-top:8px">目录只能在此选择，应用内不提供删除。找不到目标目录？在 fnOS「系统设置→应用→相册同步→应用设置→访问权限」中添加后（授权立即生效，无需重启）点「刷新」。<br>如需<strong>取消授权</strong>，请到上述 <strong>fnOS 应用中心 → 相册同步 → 应用设置 → 访问权限</strong> 中移除（应用内无法删除授权目录）。</div>';
   try {
     const data = await api("photos_dirs");
     const dirs = (data && data.dirs) || [];
@@ -899,15 +949,35 @@ async function loadPhotosDirs() {
         : d.readable ? '<span class="pd-badge ro">只读</span>'
         : '<span class="pd-badge no">未授权</span>';
       const pickable = d.writable || d.readable;
-      const onclick = pickable
-        ? ` onclick='pickPhotosDir(${esc(JSON.stringify(d.path))}${d.writable ? "" : ",true"})'`
-        : ` onclick='toastDirUnauthorized()'`;
-      return `<div class="pd-row${pickable ? "" : " pd-disabled"}"${onclick}><span class="pd-path">${esc(d.path)}</span>${d.custom ? '<span class="chip">手动</span>' : ""}${badge}</div>`;
+      // T49.8：路径一律经 data-* 属性传递，不在 onclick 的 JS 字符串里放路径——
+      // 单引号包裹的 onclick 中 esc 出的 &#39; 会被 HTML 先解码成 '，提前闭合属性导致 JS 破损/XSS。
+      const chips = `${d.authorized ? '<span class="chip">已授权</span>' : ""}${d.custom ? '<span class="chip">手动</span>' : ""}`;
+      const roAttr = d.writable ? 'data-ro="0"' : 'data-ro="1"';
+      // T52.5：应用内纯选择、不提供删除入口——取消授权统一引导去应用中心（见 hint）
+      const cls = `pd-row${pickable ? "" : " pd-disabled"}${d.writable || d.readable ? "" : " pd-unauth"}`;
+      return `<div class="${cls}" data-path="${esc(d.path)}" ${roAttr}><span class="pd-path">${esc(d.path)}</span>${chips}${badge}</div>`;
     }).join("");
     box.innerHTML = rows + hint;
+    bindPhotosDirDelegates(box);  // T49.8：事件委托绑定（幂等）
   } catch (e) {
     box.innerHTML = `<div class="tip">探测失败：${esc(e.message || e)}</div>` + hint;
   }
+}
+
+// T49.8：目录列表事件委托——路径从 data-path 读取，彻底避免内联 JS 拼路径的引号隐患。
+// 绑在容器上（非每行），innerHTML 重建后无需重新绑定；用标志位保证幂等。
+function bindPhotosDirDelegates(box) {
+  if (box._delegatesBound) return;
+  box._delegatesBound = true;
+  box.addEventListener("click", (e) => {
+    const row = e.target.closest(".pd-row");
+    if (!row) return;
+    if (row.classList.contains("pd-unauth")) {
+      toastDirUnauthorized();
+      return;
+    }
+    pickPhotosDir(row.dataset.path, row.dataset.ro === "1");
+  });
 }
 
 function toastDirUnauthorized() {
@@ -971,6 +1041,36 @@ async function checkSharedPhotosDir(acctId, photosDir, boxId) {
   box.innerHTML = clash.length
     ? `<span class="pd-badge no">注意：与账号「${esc(clash.map(a => a.name || a.id).join("、"))}」使用同一存储目录，照片会混放（新账号创建时会自动派生独立子目录，存量账号请手动调整）</span>`
     : "";
+}
+
+// T52.4：把目录输入框改为下拉菜单——选项来自官方 API 授权目录 + 已登记目录（probe_photos_dirs）。
+// 关键：当前值即便已不在可选清单（授权被取消/历史路径）也保留为一个 option 并标注失效，
+// 避免保存时丢失、并能引导用户看到"当前目录不可用"。纯选择、禁止手写任意路径。
+async function fillPhotosDirSelect(selectId, currentValue) {
+  const sel = $(selectId);
+  if (!sel) return;
+  const cur = (currentValue || "").trim();
+  let dirs = [];
+  try {
+    const data = await api("photos_dirs");
+    dirs = (data && data.dirs) || [];
+  } catch (e) { /* 探测失败仍保留当前值 */ }
+  const opts = ['<option value="">— 请选择目录 —</option>'];
+  const seen = new Set();
+  for (const d of dirs) {
+    const p = (d.path || "").trim();
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    const label = (d.writable ? "✓ " : d.readable ? "◐ " : "✗ ") + p
+      + (d.authorized ? "（应用中心授权）" : d.custom ? "（手动登记）" : "");
+    opts.push(`<option value="${esc(p)}">${esc(label)}</option>`);
+  }
+  // 当前值不在清单里 → 补一个"当前目录（授权可能已失效）"选项，保证不丢值 + 可见
+  if (cur && !seen.has(cur)) {
+    opts.push(`<option value="${esc(cur)}">⚠ 当前目录（不可用）：${esc(cur)}</option>`);
+  }
+  sel.innerHTML = opts.join("");
+  sel.value = cur;
 }
 
 // 手输路径实时探测（防抖 450ms，与 fnOS 授权状态实时一致）
@@ -1557,6 +1657,10 @@ function statusPollTick() {
 
 /* ---------- 账号管理 ---------- */
 function acctStatusBadge(a) {
+  // T52.3：授权目录失效优先显示——账号已因授权失效被自动暂停，需引导更换目录
+  if (a.photos_dir_valid === false) {
+    return '<span class="badge err" title="同步目录的授权已失效，请进入账号→同步设置更换目录">同步目录不可用</span>';
+  }
   if (progPhaseActive(a.progress)) return '<span class="badge info">同步中</span>';
   if (!a.enabled) return '<span class="badge off">已停用</span>';
   if (a.ok === true && a.auth_valid !== false) return '<span class="badge ok">正常</span>';
@@ -1604,7 +1708,8 @@ function acctStructuralHtml(a) {
           ${a.daemon_running ? "" : a.enabled ? '<span class="badge warn">daemon 未运行</span>' : ""}
         </div>
         <div class="acct-sub">${esc(sub)}</div>
-        ${a.last_error ? `<div class="acct-sub" style="color:var(--red,#c0392b)">${esc(a.last_error)}</div>` : ""}
+        ${a.photos_dir_valid === false ? `<div class="acct-sub" style="color:var(--red,#c0392b)">同步目录的授权已失效，已暂停同步（登录状态保留）。<a href="#" onclick="event.preventDefault();openAccount(${acctOpenArgs(a)})">进入账号 → 同步设置更换目录</a></div>` : ""}
+        ${a.last_error ? `<div class="acct-sub" style="color:var(--muted,#666)">${esc(a.last_error)}</div>` : ""}
         <div class="sp-slot" data-sp="${esc(a.id)}"></div>
       </div>
       <div class="acct-actions">
@@ -1679,9 +1784,15 @@ function renderOverview(d) {
   }
   const enabled = items.filter(a => a.enabled);
   const bad = enabled.filter(a => !(a.ok === true));
-  $("overview-banner").innerHTML = bad.length === 0
-    ? `<div class="banner" style="background:#e7f6ee;color:#147a45;border:1px solid #bfe8d1">✅ 全部 ${enabled.length} 个启用账号运行正常</div>`
-    : `<div class="banner warn">⚠ ${bad.length} 个账号状态待处理：${esc(bad.map(a => a.name).join("、"))}</div>`;
+  // T52.8：授权目录失效的账号（已自动暂停）单独提示，避免被误判为"运行正常"
+  const dirInvalid = items.filter(a => a.photos_dir_valid === false);
+  if (dirInvalid.length) {
+    $("overview-banner").innerHTML = `<div class="banner warn">⚠ ${dirInvalid.length} 个账号的同步目录授权已失效、已暂停同步：${esc(dirInvalid.map(a => a.name).join("、"))}。请进入账号 → 同步设置更换目录（登录状态已保留）。</div>`;
+  } else {
+    $("overview-banner").innerHTML = bad.length === 0
+      ? `<div class="banner" style="background:#e7f6ee;color:#147a45;border:1px solid #bfe8d1">✅ 全部 ${enabled.length} 个启用账号运行正常</div>`
+      : `<div class="banner warn">⚠ ${bad.length} 个账号状态待处理：${esc(bad.map(a => a.name).join("、"))}</div>`;
+  }
   $("overview-table").innerHTML = `
     <table class="ov-table" style="width:100%;border-collapse:collapse;font-size:13px">
       <thead><tr style="color:var(--muted);text-align:left">
@@ -1699,7 +1810,8 @@ function renderOverview(d) {
   $("overview-kv").innerHTML =
     `<span class="k">版本</span><span>${esc(d.version || "-")}</span>
      <span class="k">运行时长</span><span>${Math.floor((d.uptime_sec || 0) / 60)} 分钟</span>
-     <span class="k">账号数</span><span>${items.length}（启用 ${enabled.length}）</span>`;
+     <span class="k">账号数</span><span>${items.length}（启用 ${enabled.length}）</span>
+     <span class="k">卸载须知</span><span class="tip">卸载后重装/升级会重置应用身份，应用中心目录授权将失效，需到「fnOS 系统设置 → 应用 → 相册同步 → 应用设置 → 访问权限」重新授权（账号登录态与照片均保留）。</span>`;
 }
 
 /* ---------- 全局设置 ---------- */
@@ -1715,20 +1827,11 @@ async function loadGlobal(notify) {
 
 function renderGlobalCustomDirs(dirs) {
   const box = $("g-custom-dirs");
+  // T52.5/6：应用内纯选择、只读展示，不提供删除入口；取消授权引导去应用中心
   box.innerHTML = dirs.length
-    ? dirs.map(d => `<div class="chan-row"><span class="pd-path">${esc(d)}</span>
-        <button class="btn" style="margin-left:auto" onclick="removeCustomDir('${esc(d)}')">移除</button></div>`).join("")
-    : "暂无手动登记目录。提示：在账号的存储目录弹窗中手输路径并登记，即可沉淀到此处供各账号复用。";
-}
-
-async function removeCustomDir(d) {
-  try {
-    const s = await api("settings");
-    const dirs = ((s.settings || {}).custom_photos_dirs || []).filter(x => x !== d);
-    const r = await api("settings", { method: "PUT", body: { custom_photos_dirs: dirs } });
-    toast(r.message || "已移除", "ok");
-    loadGlobal();
-  } catch (e) { toast(e.message, "err"); }
+    ? dirs.map(d => `<div class="chan-row"><span class="pd-path">${esc(d)}</span></div>`).join("")
+      + '<div class="tip" style="margin-top:6px">以上为已登记的可选目录（只读）。如需取消目录授权，请到 fnOS 应用中心 → 相册同步 → 应用设置 → 访问权限 中移除。</div>'
+    : "暂无已登记目录。目录从账号存储设置的下拉中选择；如需新增授权，请到 fnOS 应用中心 → 相册同步 → 应用设置 → 访问权限 中添加。";
 }
 
 async function saveGlobal() {
@@ -1906,7 +2009,7 @@ function renderWizard() {
       <h3>新建账号 — 存储与调度</h3>
       ${wizStepsHtml()}
       <div class="field"><label>照片存储目录</label>
-        <div style="display:flex;gap:8px"><input type="text" id="w-photos_dir" placeholder="留空 = 默认目录 photos/${esc(wiz.id)}" value="${esc(wiz.input.photos_dir)}" oninput="wiz.input.photos_dir=this.value; probePhotosDir(this.value); updateWizDirPreview(); checkSharedPhotosDir(wiz.id, this.value, 'w-pd-shared')">
+        <div style="display:flex;gap:8px"><select id="w-photos_dir" onchange="wiz.input.photos_dir=this.value; probePhotosDir(this.value); updateWizDirPreview(); checkSharedPhotosDir(wiz.id, this.value, 'w-pd-shared')"><option value="">加载中…</option></select>
           <button class="btn" onclick="openPhotosDirPicker('w-photos_dir','w-pd-probe')">浏览</button></div>
         <div id="w-pd-probe" style="margin-top:4px"></div>
         <div id="w-pd-preview" class="tip" style="margin-top:4px"></div>
@@ -1938,6 +2041,7 @@ function renderWizard() {
   if (wiz.step === 1) wizInputPlatform(currentWizardPlatform());  // 注入选中平台的凭据字段
   if (wiz.step === 2) {
     _pdCtx = { input: "w-photos_dir", probe: "w-pd-probe" };  // 向导内探测目标
+    fillPhotosDirSelect("w-photos_dir", wiz.input.photos_dir || "");  // T52.4 下拉填充
     $("w-folder_structure").value = wiz.input.folder_structure;
     updateWizDirPreview();
     checkSharedPhotosDir(wiz.id, $("w-photos_dir").value, "w-pd-shared");

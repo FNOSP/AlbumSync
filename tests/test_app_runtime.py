@@ -57,10 +57,26 @@ class TestValidateSettings(unittest.TestCase):
                       validate_settings({"custom_photos_dirs": ["/ok", "photos"]}))
 
     def test_custom_dirs_cleaned_in_place(self):
-        data = {"custom_photos_dirs": ["/a", " /a ", "", "/b/"]}
-        self.assertIsNone(validate_settings(data))
-        self.assertEqual(data["custom_photos_dirs"],
-                         [os.path.normpath("/a"), os.path.normpath("/b/")])
+        # T48.3：用系统原生绝对路径构造模拟授权根，保持清洗/去重/归一语义
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as d:
+            a = os.path.realpath(os.path.join(d, "a"))
+            b = os.path.realpath(os.path.join(d, "b"))
+            with patch.object(app_runtime, "_allowed_storage_roots", return_value=[a, b]):
+                data = {"custom_photos_dirs": [a, f"  {a}  ", "", b + os.sep]}
+                self.assertIsNone(validate_settings(data))
+                self.assertEqual(data["custom_photos_dirs"], [a, os.path.realpath(b + os.sep)])
+
+    def test_custom_dirs_out_of_bounds_rejected(self):
+        # T48.3：越界目录（授权根外的原生绝对路径）必须拒绝
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as d:
+            root = os.path.realpath(os.path.join(d, "vol1"))
+            outside = os.path.realpath(os.path.join(d, "tmp"))
+            with patch.object(app_runtime, "_allowed_storage_roots", return_value=[root]):
+                err = validate_settings({"custom_photos_dirs": [outside]})
+                self.assertIsNotNone(err)
+                self.assertIn("越界", err)
 
 
 class TestValidateAccount(unittest.TestCase):
@@ -81,6 +97,28 @@ class TestValidateAccount(unittest.TestCase):
 
     def test_relative_photos_dir(self):
         self.assertIn("绝对路径", validate_account({"photos_dir": "photos"}))
+
+    def test_out_of_bounds_photos_dir(self):
+        # T48.4：授权根外的原生绝对路径必须报越界（区别于"不可写"）
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as d:
+            root = os.path.realpath(os.path.join(d, "vol1"))
+            outside = os.path.realpath(os.path.join(d, "tmp"))
+            with patch.object(app_runtime, "_allowed_storage_roots", return_value=[root]):
+                err = validate_account({"photos_dir": outside})
+                self.assertIsNotNone(err)
+                self.assertIn("越界", err)
+
+    def test_in_bounds_path_not_rejected_as_out_of_bounds(self):
+        # T48.4：落在授权根内的路径不应被误报越界（可写性另按 os.access 判定）
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as d:
+            root = os.path.realpath(os.path.join(d, "vol1"))
+            os.makedirs(root, exist_ok=True)
+            target = os.path.join(root, "photos")
+            with patch.object(app_runtime, "_allowed_storage_roots", return_value=[root]):
+                err = validate_account({"photos_dir": target})
+                self.assertNotIn("越界", err or "")
 
     def test_bad_date_format(self):
         self.assertIn("YYYY-MM-DD", validate_account({"created_after": "2026/01/01"}))
@@ -122,9 +160,15 @@ class TestGenerateAccountId(unittest.TestCase):
 class TestAppConfig(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="albumsync-cfg-"))
+        # T48：测试临时目录注册为模拟授权根
+        self._roots_patch = patch.object(
+            app_runtime, "_allowed_storage_roots",
+            return_value=[os.path.realpath(str(self.tmp))])
+        self._roots_patch.start()
         self.cfg = AppConfig(self.tmp / "config.json", self.tmp)
 
     def tearDown(self) -> None:
+        self._roots_patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_defaults_on_missing(self):
@@ -193,13 +237,14 @@ class TestAppConfig(unittest.TestCase):
         account = dict(DEFAULT_ACCOUNT)
         account.update({
             "id": "acc-huawei-abc123", "username": "u1", "password": "p1",
-            "photos_dir": "/tmp/photos", "albums": ["A"], "exclude_albums": ["B"],
+            "photos_dir": os.path.join(os.sep, "tmp", "photos"),  # 跨平台原生绝对路径
+            "albums": ["A"], "exclude_albums": ["B"],
             "created_after": "2024-01-01", "created_before": "2024-12-31",
             "cron": "@daily",
         })
         settings = dict(DEFAULT_SETTINGS)
         cfg = self.cfg.to_sync_config(account, settings)
-        self.assertEqual(str(cfg.directory), "/tmp/photos")
+        self.assertEqual(str(cfg.directory), os.path.join(os.sep, "tmp", "photos"))
         # config_dir 指向账号目录（health/state 隔离）
         self.assertEqual(cfg.config_dir, self.tmp / "accounts" / "acc-huawei-abc123")
         self.assertEqual(cfg.albums, ["A"])
@@ -332,10 +377,16 @@ class ManagerTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="albumsync-mgr-"))
+        # T48：测试环境无真实 /vol*，把临时目录注册为模拟授权根（所有 Manager 测试继承）
+        self._roots_patch = patch.object(
+            app_runtime, "_allowed_storage_roots",
+            return_value=[os.path.realpath(str(self.tmp))])
+        self._roots_patch.start()
         self.mgr = SchedulerManager(self.tmp)
 
     def tearDown(self) -> None:
         self.mgr.stop()
+        self._roots_patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _create(self, name="账号A", **extra) -> dict:
@@ -510,8 +561,8 @@ class TestPhotosDirDerivation(ManagerTest):
     """photos_dir 子目录派生（0.2.1 缺陷④：多账号目录隔离）。"""
 
     def _base(self) -> str:
-        d = tempfile.mkdtemp(prefix="albumsync-photos-")
-        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        # T48：在 ManagerTest 的模拟授权根（self.tmp）下创建，确保通过白名单
+        d = tempfile.mkdtemp(prefix="photos-", dir=str(self.tmp))
         return d
 
     def _raw_accounts(self) -> list[dict]:
@@ -733,7 +784,8 @@ class TestAccountRuntimeOps(ManagerTest):
         self.assertEqual(self.mgr.submit_2fa(acc["id"], "12ab")["status"], "error")
 
     def test_add_custom_photos_dir(self):
-        d = os.path.normpath(tempfile.mkdtemp(prefix="albumsync-custom-"))
+        # T48：在 ManagerTest 模拟授权根（self.tmp）下创建
+        d = os.path.normpath(tempfile.mkdtemp(prefix="custom-", dir=str(self.tmp)))
         try:
             result = self.mgr.add_custom_photos_dir(d)
             self.assertEqual(result["status"], "ok")

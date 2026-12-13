@@ -19,3 +19,5 @@ dev-data/
 # Python 运行产物
 __pycache__/
 *.pyc
+# 旧版工具备份
+tools/fnpack-*.exe.bak

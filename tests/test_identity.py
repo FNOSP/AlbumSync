@@ -2,6 +2,7 @@
 """AlbumSync 身份层单元测试（T30 路线 A：网关身份头直信，不触网）。"""
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import shutil
@@ -9,6 +10,9 @@ import threading
 import unittest
 from email.message import Message
 from pathlib import Path
+from unittest.mock import patch
+
+import app_runtime  # noqa: E402
 
 SERVER_DIR = Path(__file__).resolve().parent.parent / "app" / "server"
 sys.path.insert(0, str(SERVER_DIR))
@@ -185,6 +189,11 @@ class TestApiVisibilityFiltering(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="albumsync-api-ident-"))
+        # T48：临时目录注册为模拟授权根（默认 photos_dir 派生在此目录下）
+        self._roots_patch = patch.object(
+            app_runtime, "_allowed_storage_roots",
+            return_value=[os.path.realpath(str(self.tmp))])
+        self._roots_patch.start()
         self.mgr = SchedulerManager(self.tmp)
         self.mgr.create_account({"name": "A", "username": "a", "owner": "1000"})
         self.mgr.create_account({"name": "B", "username": "b", "owner": "2000"})
@@ -195,6 +204,7 @@ class TestApiVisibilityFiltering(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.mgr.stop()
+        self._roots_patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _bind(self, user_id: str, *, is_admin: bool = False,

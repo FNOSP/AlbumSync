@@ -59,6 +59,7 @@ from providers.base import ProviderCapabilities
 
 import backup as backup_pkg
 import crypto_box
+import fnos_openapi
 
 logger = logging.getLogger("albumsync.runtime")
 
@@ -82,6 +83,7 @@ DEFAULT_ACCOUNT: dict[str, Any] = {
     "owner": "",                    # fnOS 用户 id（网关 X-Trim-Userid）；空 = admin/存量账号（T30.2）
     "platform": "huawei",           # huawei | xiaomi | ...（T25 起多平台）
     "enabled": True,
+    "auth_paused_by_dir": False,    # T52.2a：因授权目录失效被自动暂停（区别于用户手动停用）
     "name": "",                     # 展示名
     "username": "",
     "password": "",
@@ -173,6 +175,84 @@ def sanitize_account_name(name: str) -> str:
     return cleaned[:48]
 
 
+def _allowed_storage_roots(extra: list[str] | None = None,
+                           *, include_authorized: bool = True) -> list[str]:
+    """构造允许的照片存储根集合（realpath 归一）。
+
+    来源：fnOS 卷 /vol[0-9]* + TRIM_DATA_SHARE_PATHS（':'/';' 分隔）+ 调用方额外根
+    （如已登记 custom_photos_dirs）+ 官方 API 实时查询的应用中心授权目录（T49.6）。
+    枚举失败的路径静默跳过；返回去重后的归一绝对路径。
+    """
+    roots: list[str] = []
+    # fnOS 卷根：/vol1 /vol2 ...
+    try:
+        for vol in Path("/").glob("vol[0-9]*"):
+            if vol.is_dir():
+                roots.append(os.path.realpath(str(vol)))
+    except OSError:
+        pass
+    # data-share 声明目录（fnOS 注入，分隔符 ':' 或 ';'）
+    # 注意 Windows 盘符 'C:' 自身含冒号，不能简单 split('[;:]')——
+    # 先按 ';' 拆段，每段若是 'X:\\...' / 'X:/...' 盘符路径则整体保留，否则按 ':' 拆。
+    for seg in os.environ.get("TRIM_DATA_SHARE_PATHS", "").split(";"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        if re.match(r"^[A-Za-z]:[\\/]", seg):
+            roots.append(os.path.realpath(seg))
+        else:
+            for part in seg.split(":"):
+                part = part.strip()
+                if part:
+                    roots.append(os.path.realpath(part))
+    for part in extra or []:
+        if isinstance(part, str) and part.strip():
+            roots.append(os.path.realpath(part.strip()))
+    # T49.6：官方 API 实时查询的应用中心授权目录（只读），失败静默降级
+    if include_authorized:
+        try:
+            for item in fnos_openapi.query_authorized_dirs():
+                p = item.get("path")
+                if isinstance(p, str) and p.strip():
+                    roots.append(os.path.realpath(p.strip()))
+        except Exception as exc:
+            logger.warning("query_authorized_dirs failed in _allowed_storage_roots: %s", exc)
+    # 去重保序
+    seen: set[str] = set()
+    out: list[str] = []
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def resolve_storage_dir(raw: str, *, extra_roots: list[str] | None = None) -> tuple[str, str]:
+    """校验并归一照片存储目录：strip → isabs → realpath → commonpath 白名单。
+
+    返回 (归一绝对路径, 错误信息)。错误非空表示越界/非法，调用方应拒绝入库。
+    允许根 = /vol* 卷 + TRIM_DATA_SHARE_PATHS + extra_roots（已登记的 custom 目录）。
+
+    **禁止字符串 startswith 前缀判断**（'/vol1abc' 会误过）；用 os.path.commonpath
+    确保目标真实落在某个允许根内（含符号链接与 '..' 逃逸也已由 realpath 消除）。
+    """
+    raw_s = str(raw or "").strip()
+    if not raw_s or not os.path.isabs(raw_s):
+        return "", "必须为绝对路径（如 /vol1/1000/photos）"
+    p = os.path.realpath(os.path.normpath(raw_s))
+    roots = _allowed_storage_roots(extra_roots)
+    if not roots:
+        return "", "未检测到可用的授权存储卷（/vol* 或 data-share），无法校验目录边界"
+    for root in roots:
+        try:
+            if os.path.commonpath([p, root]) == root:
+                return p, ""
+        except ValueError:
+            # 不同盘符/混合相对路径，commonpath 抛 ValueError → 视为不在该根内
+            continue
+    return "", f"目录越界：{raw} 不在已授权的存储卷/data-share 目录内"
+
+
 def derive_photos_dir(base_dir: str, name: str, account_id: str,
                       existing_accounts: list[dict[str, Any]]) -> tuple[str, str]:
     """派生账号专属存储子目录：<base>/<安全化账号名>；重名追加账号 id 短后缀。
@@ -184,7 +264,11 @@ def derive_photos_dir(base_dir: str, name: str, account_id: str,
         return "", ""
     if not os.path.isabs(raw_base):
         return "", "photos_dir 必须为绝对路径（如 /vol1/1000/photos 或共享目录路径）"
-    base = Path(raw_base).expanduser()
+    # T48.5：base 必须在授权根内（realpath 后判定），防止逃逸路径派生出越界子目录
+    resolved_base, boundary_err = resolve_storage_dir(raw_base)
+    if boundary_err:
+        return "", f"photos_dir {boundary_err}"
+    base = Path(resolved_base)
 
     def _norm(p: Path) -> str:
         return os.path.normpath(os.path.abspath(str(p)))
@@ -240,9 +324,9 @@ def validate_settings(data: dict[str, Any]) -> str | None:
             vs_raw = str(v).strip()
             if not vs_raw:
                 continue
-            vs = os.path.normpath(vs_raw)
-            if not os.path.isabs(vs):
-                return f"custom_photos_dirs 含非绝对路径: {vs_raw}"
+            vs, err = resolve_storage_dir(vs_raw)
+            if err:
+                return f"custom_photos_dirs 含非法目录: {vs_raw}（{err}）"
             if vs not in cleaned:
                 cleaned.append(vs)
         data["custom_photos_dirs"] = cleaned
@@ -348,6 +432,12 @@ def validate_account(data: dict[str, Any], tz: str | None = None) -> str | None:
         pd = str(photos_dir).strip()
         if not os.path.isabs(pd):
             return "photos_dir 必须为绝对路径（如 /vol1/1000/photos 或共享目录路径）"
+        # T48.4：边界白名单优先于可写性探测——先确认落在授权卷/data-share 内，
+        # 避免 /tmp 等包用户可写目录被当作合法存储目录。
+        resolved, boundary_err = resolve_storage_dir(pd)
+        if boundary_err:
+            return f"photos_dir {boundary_err}"
+        pd = resolved
         # 可写性预检：沿目录树向上找最近存在的祖先做写权限探测。
         # fnOS 通过内核级 trim_acl 授权（应用设置→访问权限），未授权目录
         # 此处即拦截，避免等到运行时才报 PermissionError。
