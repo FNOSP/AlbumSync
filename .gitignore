@@ -21,3 +21,9 @@ __pycache__/
 *.pyc
 # 旧版工具备份
 tools/fnpack-*.exe.bak
+
+# T57.8 验证工作目录（含验证脚本与日志——会话凭据绝不落此处，但目录属临时性质）
+.workbuddy-t57/captcha_real.png
+.workbuddy-t57/*.b64
+# 预览产物（本地调试用）
+.preview/

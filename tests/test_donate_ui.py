@@ -37,6 +37,12 @@ class TestDonateButton(unittest.TestCase):
         self.assertIn('alt="微信收款码"', self.src)
         self.assertIn('alt="支付宝收款码"', self.src)
 
+    def test_group_qrcode_referenced(self):
+        # 微信群二维码（T59）：弹窗内需引用资源并带 alt 文案
+        self.assertIn("./images/group-wechat.jpg", self.src)
+        self.assertIn('alt="微信群二维码"', self.src)
+        self.assertIn("微信群二维码</figcaption>", self.src)
+
     def test_nickname_hint_present(self):
         # 文案必须提示：捐赠备注飞牛论坛昵称
         self.assertIn("备注您的飞牛论坛昵称", self.src)

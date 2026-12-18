@@ -41,6 +41,12 @@ from providers.xiaomi import (
     make_xiaomi_auth_strategy,
     make_xiaomi_provider,
 )
+from providers.honor import (
+    HONOR_CAPABILITIES,
+    HonorAuthStrategy,
+    make_honor_auth_strategy,
+    make_honor_provider,
+)
 
 
 @dataclass(frozen=True)
@@ -84,6 +90,11 @@ def _icloud_session_files(account_id: str) -> tuple[str, ...]:
     return (f"icloud_{suffix}_session.json", f"icloud_{suffix}_cookies.lwp")
 
 
+def _honor_session_files(account_id: str) -> tuple[str, ...]:
+    suffix = account_id or "default"
+    return (f"honor_{suffix}_portal.json", "honor_pending_captcha.json")
+
+
 PLATFORMS: dict[str, PlatformSpec] = {
     "huawei": PlatformSpec(
         platform="huawei",
@@ -108,6 +119,14 @@ PLATFORMS: dict[str, PlatformSpec] = {
         provider_factory=make_icloud_provider,
         auth_strategy_factory=make_icloud_auth_strategy,
         session_files=_icloud_session_files,
+    ),
+    "honor": PlatformSpec(
+        platform="honor",
+        display_name="荣耀云相册",
+        capabilities=HONOR_CAPABILITIES,
+        provider_factory=make_honor_provider,
+        auth_strategy_factory=make_honor_auth_strategy,
+        session_files=_honor_session_files,
     ),
 }
 
@@ -142,6 +161,7 @@ __all__ = [
     "XiaomiAuthStrategy",
     "ICloudProvider",
     "ICloudAuthStrategy",
+    "HonorAuthStrategy",
     "get_platform_spec",
     "known_platforms",
 ]

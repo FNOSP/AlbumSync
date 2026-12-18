@@ -465,6 +465,10 @@ class SchedulerManager:
     def web_login(self, account_id: str) -> dict[str, Any]:
         return self._require_runtime(account_id).web_login()
 
+    def refresh_captcha(self, account_id: str) -> dict[str, Any]:
+        """刷新图片验证码（T57.6 荣耀两段式「换一张」）。"""
+        return self._require_runtime(account_id).refresh_captcha()
+
     def submit_2fa(self, account_id: str, code: str) -> dict[str, Any]:
         return self._require_runtime(account_id).submit_2fa(code)
 
@@ -712,6 +716,99 @@ class SchedulerManager:
             logger.info("custom photos dir added: %s", p)
             return {"status": "ok", "message": "已添加到可选目录",
                     "custom_photos_dirs": customs}
+
+    # ---------- 备份功能（T55）：全局配置读取 / 目标探测 / 凭据加密 ----------
+
+    def get_backup_config(self) -> dict[str, Any]:
+        """备份全局配置（运行时视图：webdav 密码出内存明文供连接测试；落盘仅密文信封）。"""
+        settings = self._load_cfg()["settings"]
+        bk = dict(DEFAULT_SETTINGS.get("backup") or {})
+        bk.update(settings.get("backup") or {})
+        # 密文解密（明文仅运行时返回给连接测试；GET settings 时前端只拿密文存在性）
+        enc = bk.get("webdav_password_enc")
+        if enc:
+            try:
+                cfg_store = AppConfig(self.pkgvar / "config.json", self.pkgvar)
+                bk["webdav_password"] = cfg_store.decrypt_password(
+                    "backup-global", enc
+                )
+            except Exception:  # noqa: BLE001 - 密文损坏降级空串
+                bk["webdav_password"] = ""
+        else:
+            bk["webdav_password"] = ""
+        return bk
+
+    def probe_backup_target(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """连接测试：构造目标适配器 probe（NAS 目录 / WebDAV）。
+
+        body: {type: nas|webdav, nas_path?, webdav_url?, webdav_username?,
+               webdav_password?}（密码可传明文一次性测试，不落盘）
+        """
+        import backup_sync
+        bk_type = str(payload.get("type") or "")
+        if bk_type == "nas":
+            raw = str(payload.get("nas_path") or "").strip()
+            if not raw:
+                return {"status": "error", "message": "NAS 目录路径必填"}
+            # 授权根判定注入（同 T52 批量路径）
+            try:
+                roots = fnos_openapi.query_authorized_dirs()
+                root_paths = [str(r.get("path")) for r in roots if r.get("path")]
+            except Exception:  # noqa: BLE001 - API 失败 = 未知态不拦截
+                root_paths = None
+            tgt = backup_sync.LocalDirTarget(
+                Path(raw), authorized_roots=root_paths,
+                default_pkgvar=str(self.pkgvar),
+            )
+            res = tgt.probe()
+            return {"status": "ok" if res["ok"] else "error",
+                    "probe": res, "message": res.get("detail", "")}
+        if bk_type == "webdav":
+            url = str(payload.get("webdav_url") or "").strip()
+            if not url:
+                return {"status": "error", "message": "WebDAV URL 必填"}
+            client = backup_sync.WebDavClient(
+                url,
+                username=str(payload.get("webdav_username") or ""),
+                password=str(payload.get("webdav_password") or ""),
+                timeout=10,
+            )
+            tgt = backup_sync.WebDavTarget(client)
+            res = tgt.probe()
+            return {"status": "ok" if res["ok"] else "error",
+                    "probe": res, "message": res.get("detail", "")}
+        return {"status": "error", "message": "type 仅支持 nas / webdav"}
+
+    def save_backup_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """保存备份全局配置（WebDAV 密码明文 → 加密信封后落 settings.backup）。"""
+        with self._lock:
+            cfg = self._load_cfg()
+            settings = dict(cfg["settings"])
+            bk = dict(settings.get("backup") or {})
+            for key in ("type", "nas_path", "webdav_url", "webdav_username",
+                        "volume_size", "bucket_threshold", "schedule"):
+                if key in payload:
+                    bk[key] = payload[key]
+            # 密码：明文传值 → 加密信封（空 = 清除）
+            password = payload.get("webdav_password")
+            if password is not None:
+                if str(password):
+                    cfg_store = AppConfig(self.pkgvar / "config.json", self.pkgvar)
+                    bk["webdav_password_enc"] = cfg_store.encrypt_password(
+                        "backup-global", str(password)
+                    )
+                else:
+                    bk["webdav_password_enc"] = None
+            settings["backup"] = bk
+            error = validate_settings(settings)
+            if error:
+                return {"status": "error", "message": error}
+            cfg["settings"] = settings
+            try:
+                self._persist(cfg)
+            except Exception as exc:  # noqa: BLE001
+                return {"status": "error", "message": f"写入配置失败: {exc}"}
+            return {"status": "ok", "message": "备份配置已保存"}
 
     # ---------- 凭据备份（0.3.0） ----------
 

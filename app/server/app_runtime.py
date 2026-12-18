@@ -33,6 +33,7 @@ import secrets
 import shutil
 import threading
 import time
+import urllib.parse
 from collections import deque
 from contextvars import ContextVar
 from logging.handlers import RotatingFileHandler
@@ -57,6 +58,23 @@ from hwcloudpd.sync import SyncEngine
 from providers import get_platform_spec
 from providers.base import ProviderCapabilities
 
+# 荣耀图片验证码挑战（T57.5 两段式；平台层异常，延迟导入防循环依赖）
+try:
+    from providers.honor import HonorCaptchaChallengeError  # type: ignore
+except Exception:  # pragma: no cover - providers.honor 不可用时降级
+    HonorCaptchaChallengeError = None  # type: ignore
+
+try:
+    from providers.honor.cas_client import CaptchaRetryError as _HonorCaptchaRetry  # type: ignore
+except Exception:  # pragma: no cover
+    _HonorCaptchaRetry = None  # type: ignore
+
+
+def _is_captcha_retry(exc: BaseException) -> bool:
+    """荣耀验证码可重试异常判定（模块缺失时恒 False）。"""
+    return _HonorCaptchaRetry is not None and isinstance(exc, _HonorCaptchaRetry)
+
+
 import backup as backup_pkg
 import crypto_box
 import fnos_openapi
@@ -75,6 +93,23 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "log_level": "INFO",
     # 凭据备份包默认导出目录；空 = <pkgvar>/backups（0.3.0）
     "backup_dir": "",
+    # 备份功能全局配置（T55.6）：
+    #   type: "nas" | "webdav"（目标类型用户自选）
+    #   nas_path: NAS 目录目标（授权根内）
+    #   webdav_url / webdav_username：WebDAV 连接（凭据密码加密信封 webdav_password_enc）
+    #   volume_size: 分卷大小（0=不分卷；字节）
+    #   bucket_threshold: 目录条目分桶阈值（默认 800）
+    #   schedule: 备份频率 cron 表达式（空 = 仅手动）
+    "backup": {
+        "type": "",
+        "nas_path": "",
+        "webdav_url": "",
+        "webdav_username": "",
+        "webdav_password_enc": None,
+        "volume_size": 0,
+        "bucket_threshold": 800,
+        "schedule": "",
+    },
 }
 
 # ---------- 账号字段（每账号一份） ----------
@@ -340,6 +375,45 @@ def validate_settings(data: dict[str, Any]) -> str | None:
         if not os.path.isabs(bd):
             return f"backup_dir 必须为绝对路径: {backup_dir}"
         data["backup_dir"] = bd
+
+    # 备份功能全局配置（T55.6）：类型/路径/URL/分卷/阈值校验
+    bk = data.get("backup")
+    if bk is not None:
+        if not isinstance(bk, dict):
+            return "backup 必须为对象"
+        bk_type = str(bk.get("type") or "")
+        if bk_type not in ("", "nas", "webdav"):
+            return "backup.type 仅支持 nas / webdav"
+        if bk_type == "nas":
+            nas_path = str(bk.get("nas_path") or "").strip()
+            if nas_path:
+                np, err = resolve_storage_dir(nas_path)
+                if err:
+                    return f"backup.nas_path 非法: {err}"
+                bk["nas_path"] = np
+        elif bk_type == "webdav":
+            url = str(bk.get("webdav_url") or "").strip()
+            if url:
+                try:
+                    parsed = urllib.parse.urlparse(url)
+                    port = parsed.port  # 非法端口抛 ValueError
+                except ValueError:
+                    return f"backup.webdav_url 端口非法: {url}"
+                if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                    return f"backup.webdav_url 格式非法: {url}"
+                if port is not None and not (1 <= port <= 65535):
+                    return f"backup.webdav_url 端口非法: {port}"
+                bk["webdav_url"] = url
+            vs = bk.get("volume_size")
+            if vs is not None and (not isinstance(vs, int) or vs < 0):
+                return "backup.volume_size 必须为非负整数（0=不分卷）"
+            bt = bk.get("bucket_threshold")
+            if bt is not None and (not isinstance(bt, int) or bt < 1):
+                return "backup.bucket_threshold 必须为正整数"
+        # 凭据信封格式容错校验（密文结构由 crypto_box 负责）
+        enc = bk.get("webdav_password_enc")
+        if enc is not None and not isinstance(enc, dict):
+            return "backup.webdav_password_enc 格式非法"
 
     return None
 
@@ -1211,6 +1285,16 @@ class AccountRuntime:
                     "output": lines,
                 }
             except (InvalidCredentialsError, CaptchaRequiredError, AuthExpiredError) as exc:
+                # 荣耀图片验证码挑战（HonorCaptchaChallengeError ⊂ AuthExpiredError）
+                if HonorCaptchaChallengeError is not None and isinstance(
+                    exc, HonorCaptchaChallengeError
+                ):
+                    return {
+                        "status": "captcha_required",
+                        "message": str(exc),
+                        "image": f"data:image/png;base64,{exc.image_b64}",
+                        "output": lines,
+                    }
                 return {"status": "error", "message": str(exc), "output": lines}
             except Exception as exc:
                 return {"status": "error", "message": f"登录失败: {exc}", "output": lines}
@@ -1220,9 +1304,13 @@ class AccountRuntime:
             self._login_lock.release()
 
     def submit_2fa(self, code: str) -> dict[str, Any]:
-        """提交 6 位二次验证码，恢复 pending 2FA 流程。"""
+        """提交二次验证码（华为 6 位数字 / 荣耀图片验证码 4-6 位），恢复 pending 流程。"""
         code = str(code or "").strip()
-        if not re.fullmatch(r"\d{6}", code):
+        is_honor = str(getattr(self, "platform", "") or "") == "honor"
+        if is_honor:
+            if not re.fullmatch(r"[0-9A-Za-z]{4,6}", code):
+                return {"status": "error", "message": "验证码须为 4-6 位字符"}
+        elif not re.fullmatch(r"\d{6}", code):
             return {"status": "error", "message": "验证码须为 6 位数字"}
         if not self._login_lock.acquire(blocking=False):
             return {"status": "busy", "message": "已有登录/验证流程进行中，请稍候"}
@@ -1239,6 +1327,21 @@ class AccountRuntime:
                     "output": lines,
                 }
             except (InvalidCredentialsError, CaptchaRequiredError, AuthExpiredError) as exc:
+                # 荣耀验证码错误可重试（CaptchaRetryError ⊂ HonorCaptchaError ⊂
+                # AuthExpiredError）：返回新图让 UI 继续输入
+                if is_honor and _is_captcha_retry(exc):
+                    image = ""
+                    try:
+                        r = self.strategy.refresh_pending_captcha()
+                        image = f"data:image/png;base64,{r.get('image_b64', '')}"
+                    except Exception:  # noqa: BLE001 - 刷图失败不阻断提示
+                        pass
+                    return {
+                        "status": "captcha_retry",
+                        "message": f"{exc}（可重试）",
+                        "image": image,
+                        "output": lines,
+                    }
                 return {"status": "error", "message": str(exc), "output": lines}
             except Exception as exc:
                 return {"status": "error", "message": f"二次验证失败: {exc}", "output": lines}
@@ -1258,6 +1361,21 @@ class AccountRuntime:
             "user_id": getattr(session, "user_id", "") or "",
             "output": lines,
         }
+
+    def refresh_captcha(self) -> dict[str, Any]:
+        """刷新图片验证码（T57.6 荣耀两段式「换一张」；其他平台返回不支持）。"""
+        refresh_fn = getattr(self.strategy, "refresh_pending_captcha", None)
+        if refresh_fn is None:
+            return {"status": "error", "message": "当前平台不支持图片验证码"}
+        with self._log_ctx():
+            try:
+                r = refresh_fn()
+            except Exception as exc:
+                return {"status": "error", "message": f"刷新验证码失败: {exc}"}
+            return {
+                "status": "ok",
+                "image": f"data:image/png;base64,{r.get('image_b64', '')}",
+            }
 
     def import_curl(self, curl_text: str) -> dict[str, Any]:
         text = str(curl_text or "").strip()

@@ -1,5 +1,5 @@
 appname                    = AlbumSync
-version                    = 0.3.45
+version                    = 0.3.50
 display_name               = 相册同步
 desc                       = """多云相册备份到飞牛 NAS。支持多账号：同一平台可添加多个账号，各自独立管理相册选择、存储目录、调度与登录态，账号间完全隔离、互不干扰，配置保存按账号热生效。华为云空间支持两种登录：浏览器会话 cURL 导入（免密码）与账号密码登录（短信/邮箱二次验证码在网页提交，信任设备后静默重登）。小米云相册（i.mi.com）支持浏览器 cookie 导入（免密码，不支持自动重登）。iCloud 云相册支持 Apple ID/密码登录、双重认证/两步验证及国际区/中国区。同步能力：按相册/文件类型/时间范围过滤、增量下载、目录结构模板、删除镜像策略、并发与限速、cron 定时同步、dry-run 预览、Webhook 通知。账号密码使用机器密钥加密落盘（config 仅存密文），并支持口令加密的凭据备份导出/导入（.asbak，可在全局设置中配置备份目录）。内置 Web 管理界面（账号管理/状态总览/全局设置/单账号工作区）。华为/小米同步引擎基于上游开源项目 hwcloudpd；iCloud 协议复用随包 vendor 的 icloud_photos_downloader 及其纯 Python 依赖，无需 venv/pip 或 NAS 额外安装。开源地址：https://github.com/tuber0613/hwcloudpd"""
 platform                   = x86
@@ -16,6 +16,18 @@ checkport                  = false
 install_dep_apps           = python311
 disable_authorization_path = false
 changelog                  = """
+- 0.3.50 一键部署脚本构建（tools/deploy.py），功能无变更
+- 0.3.49 一键部署脚本构建（tools/deploy.py），功能无变更
+- 0.3.48 一键部署脚本构建（tools/deploy.py），功能无变更
+- 0.3.47 一键部署脚本构建（tools/deploy.py），功能无变更
+- 0.3.46 荣耀云相册登录（T57，Phase 1 认证先行）：新增荣耀平台（2023-11-23 后上市设备），
+  应用内账密 + 图片验证码两段式登录——后端纯标准库实现荣耀 CAS 登录链（OAuth authorize →
+  CAS remoteLogin → loginAuth 令牌 → chkRisk → jsRemoteLogin → 回调闭环 → 门户会话
+  hc_CSRF_Token 加密落盘 + 心跳探活）；验证码图片嵌入应用内展示、点击换图、错码可重试；
+  极验滑块会话按合规边界明确引导 cURL 导入（不自实现轨迹协议）；会话挂起 5 分钟 TTL，
+  登录成功后 updateTrustBrowser 信任浏览器降低后续验证码频率。能力声明数据面全关
+  （图库同步 T58 后续），UI 平台注册表新增 platform-honor.js。新增 45 项测试（WSL 435 绿，
+  2 项预存失败与本版无关）。协议实证档案见 docs/spike-honor/SPIKE-RESULT.md。
 - 0.3.45 方案1：移除 wizard/uninstall（实测其会阻断 CLI 卸载，10030 强制 Web UI，与自动部署
   互斥）；"卸载重装丢授权"提示改放状态总览页常驻"卸载须知"；deploy.py 卸载失败即中止
   （不再静默继续造成假部署成功），识别 10030 给出向导指引。

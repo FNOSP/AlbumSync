@@ -243,6 +243,8 @@ class RequestHandler(GatewayMixin, BaseHTTPRequestHandler):
                 self.api_get(self.manager.status_snapshot)
             elif path == "/api/settings":
                 self.api_get(self.manager.get_settings, wrap_key="settings")
+            elif path == "/api/backup/config":
+                self.api_get(self.manager.get_backup_config, wrap_key="backup")
             elif path == "/api/backup/list":
                 self.api_get(self.manager.list_backups)
             elif path == "/api/accounts":
@@ -282,6 +284,10 @@ class RequestHandler(GatewayMixin, BaseHTTPRequestHandler):
                 self.api_post(mg.create_account, body)
             elif path == "/api/settings":
                 self.api_post(mg.save_settings, body)
+            elif path == "/api/backup/config":
+                self.api_post(mg.save_backup_config, body)
+            elif path == "/api/backup/probe":
+                self.api_post(mg.probe_backup_target, body)
             elif path == "/api/backup/export":
                 self.api_post(mg.export_backup, body)
             elif path == "/api/backup/inspect":
@@ -389,6 +395,8 @@ class RequestHandler(GatewayMixin, BaseHTTPRequestHandler):
             self.api_post(mg.web_login, acct)
         elif action == "auth/2fa":
             self.api_post(mg.submit_2fa, acct, str(body.get("code") or ""))
+        elif action == "auth/captcha/refresh":
+            self.api_post(mg.refresh_captcha, acct)
         elif action == "auth/import-curl":
             self.api_post(mg.import_curl, acct, str(body.get("curl") or ""))
         elif action == "auth/import-longterm":
