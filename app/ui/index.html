@@ -876,20 +876,54 @@ async function saveConfig() {
 let _pdCtx = { input: "f-photos_dir", probe: "pd-probe" };
 
 /* ---------- 捐赠弹窗（T53）：名字叫「不要点」的按钮，点开后放收款码 ---------- */
-// 捐赠榜：每次发版手工更新（仅昵称，按名次排序；**不写金额**，只体现排名）。
-// 维护说明：收到捐赠后，按金额从高到低把昵称插入/调整到数组对应位置即可。
-const DONATE_RANKING = [
-  // 例：["牛油果的粉丝"]，首个捐赠者将占据榜首
-];
+// 捐赠贡献榜：数据外置 ui/data/donors.json（2026-12-18 起）——发版时只改 JSON 文件，
+// 不再改代码。结构：{special: [{nickname, avatar, title}], ranked: [{nickname}]}。
+// special = 特别贡献栏（置顶、可带头像）；ranked 按捐赠金额从高到低（不写金额）。
+let _donorsCache = null;
+async function loadDonors() {
+  if (_donorsCache) return _donorsCache;
+  try {
+    const res = await fetch("data/donors.json", { cache: "no-cache" });
+    if (!res.ok) throw new Error(res.status);
+    _donorsCache = await res.json();
+  } catch (e) {
+    _donorsCache = { special: [], ranked: [] };  // 数据文件缺失 → 空榜降级
+  }
+  return _donorsCache;
+}
 
-function donateRankingHtml() {
-  if (!DONATE_RANKING.length) {
+function donorAvatarHtml(entry, size = 44) {
+  if (!entry.avatar) return "";
+  return `<img src="${esc(entry.avatar)}" alt="${esc(entry.nickname)}" style="width:${size}px;height:${size}px;border-radius:50%;object-fit:cover;border:2px solid var(--border);vertical-align:middle">`;
+}
+
+function donateSpecialHtml(donors) {
+  if (!donors.special || !donors.special.length) return "";
+  const cards = donors.special.map(entry =>
+    `<div style="display:flex;align-items:center;gap:12px;padding:10px 12px;margin:6px 0;border:1px dashed var(--border);border-radius:12px;background:linear-gradient(135deg,rgba(255,215,0,.07),transparent)">
+       ${donorAvatarHtml(entry, 48)}
+       <div>
+         <div style="font-size:14.5px;font-weight:600">🌟 ${esc(entry.nickname)}${entry.title ? ` <span class="chip" style="font-weight:400">${esc(entry.title)}</span>` : ""}</div>
+         ${entry.note ? `<div class="tip" style="margin-top:2px">${esc(entry.note)}</div>` : ""}
+       </div>
+     </div>`).join("");
+  return `<div style="margin-top:10px;text-align:left"><b style="font-size:13.5px">💝 特别贡献</b>${cards}</div>`;
+}
+
+function donateRankingRowsHtml(ranked) {
+  if (!ranked.length) {
     return '<div class="tip" style="margin-top:6px">🥇 榜单虚位以待——第一片面包会是谁？</div>';
   }
   const medals = ["🥇", "🥈", "🥉"];
-  return `<div style="margin-top:10px;text-align:left">${DONATE_RANKING.map((nick, i) =>
-    `<div style="padding:3px 0;font-size:13.5px">${medals[i] || "🏅"} 第 ${i + 1} 名 · ${esc(nick)}</div>`
-  ).join("")}</div>`;
+  return `${ranked.map((entry, i) =>
+    `<div style="padding:3px 0;font-size:13.5px">${medals[i] || "🏅"} 第 ${i + 1} 名 · ${esc(entry.nickname)}</div>`
+  ).join("")}`;
+}
+
+async function donateRankingHtml() {
+  const donors = await loadDonors();
+  return donateSpecialHtml(donors) +
+    `<div style="margin-top:10px;text-align:left"><b style="font-size:13.5px">🏆 捐赠榜</b>${donateRankingRowsHtml(donors.ranked || [])}</div>`;
 }
 
 function openDonateModal() {
@@ -924,10 +958,15 @@ function openDonateModal() {
          💡 捐赠时请<strong>备注您的飞牛论坛昵称</strong>——每次应用更新时，会按捐赠金额公布支持者名次
          （仅展示昵称与排名，不展示具体金额）。
        </div>
-       <div style="margin-top:8px;text-align:left"><b style="font-size:13.5px">🏆 捐赠榜</b>${donateRankingHtml()}</div>
+       <div id="donate-board" style="margin-top:8px;text-align:left"><div class="tip">加载贡献榜…</div></div>
      </div>
      <div class="actions"><button class="btn" onclick="closeModal2()">关闭</button></div>`;
   $("overlay2").classList.add("show");
+  // 贡献榜异步加载（外置 donors.json——数据维护不改代码）
+  donateRankingHtml().then(html => {
+    const el = $("donate-board");
+    if (el) el.innerHTML = html;
+  });
 }
 
 async function openPhotosDirPicker(inputId, probeId) {

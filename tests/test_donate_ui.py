@@ -9,6 +9,8 @@ import re
 import unittest
 from pathlib import Path
 
+UI_DIR = Path(__file__).resolve().parent.parent / "app" / "ui"
+
 INDEX = Path(__file__).resolve().parent.parent / "app" / "ui" / "index.html"
 
 
@@ -52,21 +54,56 @@ class TestDonateButton(unittest.TestCase):
         self.assertIn("按捐赠金额", self.src)
         self.assertIn("不展示具体金额", self.src)
 
-    def test_ranking_array_no_amount_fields(self):
-        # 捐赠榜数组仅昵称（结构上不可能出现金额字段）
-        m = re.search(r"const DONATE_RANKING = \[(.*?)\];", self.src, re.S)
-        self.assertIsNotNone(m, "DONATE_RANKING 数组缺失")
-        body = m.group(1)
-        # 空数组或纯字符串数组；断言无数字金额型元素
-        self.assertNotRegex(body, r"\d+(\.\d+)?\s*[,}]")
+    def test_donors_json_externalized(self):
+        # T59+：贡献榜外置 ui/data/donors.json（数据维护不改代码）
+        self.assertIn("data/donors.json", self.src)
+        self.assertIn("loadDonors", self.src)
+        donors_path = UI_DIR / "data" / "donors.json"
+        self.assertTrue(donors_path.exists(), "donors.json 缺失")
+        import json as _json
+        donors = _json.loads(donors_path.read_text(encoding="utf-8"))
+        # 结构契约：special（特别贡献）+ ranked（排行榜）
+        self.assertIn("special", donors)
+        self.assertIn("ranked", donors)
+        for key in ("special", "ranked"):
+            self.assertIsInstance(donors[key], list)
+            for entry in donors[key]:
+                self.assertIn("nickname", entry)
+                self.assertIsInstance(entry["nickname"], str)
+                # 仅昵称/头像路径/标题——不写金额字段
+                self.assertNotIn("amount", entry)
+                self.assertNotIn("金额", str(entry))
+
+    def test_donors_json_no_amount_fields(self):
+        # 数据文件结构上无金额数字（防手滑写入）
+        donors_path = UI_DIR / "data" / "donors.json"
+        raw = donors_path.read_text(encoding="utf-8")
+        self.assertNotRegex(raw, r'"amount"\s*:')
+
+    def test_special_contributor_card(self):
+        # 特别贡献栏：KIKI（第一位捐赠者）头像 + 标题
+        donors_path = UI_DIR / "data" / "donors.json"
+        import json as _json
+        donors = _json.loads(donors_path.read_text(encoding="utf-8"))
+        special = donors.get("special") or []
+        self.assertTrue(any(e.get("nickname") == "KIKI" for e in special),
+                        "KIKI 应在特别贡献栏")
+        kiki = next(e for e in special if e.get("nickname") == "KIKI")
+        self.assertEqual(kiki.get("title"), "第一位捐赠者")
+        self.assertIn("donor-kiki.png", kiki.get("avatar", ""))
+        # 头像资源真实存在
+        self.assertTrue((UI_DIR / "images" / "donor-kiki.png").exists())
+        # 前端渲染函数存在
+        self.assertIn("donateSpecialHtml", self.src)
+        self.assertIn("donorAvatarHtml", self.src)
 
     def test_empty_ranking_placeholder(self):
         # 空榜显示占位文案
         self.assertIn("虚位以待", self.src)
 
     def test_ranking_renders_names_only(self):
-        # 渲染逻辑只输出名次+昵称
-        self.assertRegex(self.src, r"第 \$\{i \+ 1\} 名 · \$\{esc\(nick\)\}")
+        # 渲染逻辑只输出名次+昵称（entry.nickname 形态）
+        self.assertRegex(self.src, r"第 \$\{i \+ 1\} 名 · \$\{esc\(entry\.nickname\)\}")
 
 
 if __name__ == "__main__":

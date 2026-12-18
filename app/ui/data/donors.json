@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "updated_at": "2026-12-18",
+  "maintainer_note": "捐赠贡献榜数据文件——收到新捐赠后在此追加/调整，无需改代码。ranked 按捐赠金额从高到低排序（不写金额）；special 为特别贡献栏（置顶展示，可带头像）。头像图片放 ui/images/ 目录，这里写相对路径 ./images/<文件名>。",
+  "special": [
+    {
+      "nickname": "KIKI",
+      "avatar": "./images/donor-kiki.png",
+      "title": "第一位捐赠者",
+      "note": ""
+    }
+  ],
+  "ranked": [
+    { "nickname": "KIKI" }
+  ]
+}
