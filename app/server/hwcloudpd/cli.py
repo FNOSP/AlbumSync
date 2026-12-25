@@ -292,12 +292,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Session heartbeatCheck interval in seconds when running in daemon mode",
     )
     parser.add_argument(
-        "--no-run-on-startup",
-        action="store_true",
-        default=not env_bool("HWCLOUD_RUN_ON_STARTUP", True),
-        help="In daemon mode, wait for the first cron/interval tick instead of syncing immediately",
-    )
-    parser.add_argument(
         "--full-scan-interval-hours",
         type=float,
         default=env_float("HWCLOUD_FULL_SCAN_INTERVAL_HOURS", 168.0),
@@ -376,7 +370,6 @@ def args_to_config(ns: argparse.Namespace) -> SyncConfig:
         cron=ns.cron,
         watch_interval=ns.watch_with_interval,
         keepalive_interval=max(10, int(ns.keepalive_interval)),
-        run_on_startup=not bool(ns.no_run_on_startup),
         full_scan_interval_hours=full_scan,
         webhook_url=ns.webhook_url,
         telegram_chat_id=ns.telegram_chat_id,

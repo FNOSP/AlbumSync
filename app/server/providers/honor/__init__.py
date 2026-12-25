@@ -18,6 +18,8 @@ import http.cookiejar
 import json
 import logging
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -36,10 +38,12 @@ from providers.honor.cas_client import (
     start_cas_session,
     submit_login,
 )
+from providers.honor import gallery_auth as ga
 from providers.honor.portal_session import (
     HonorPortalSession,
     HonorPortalSessionError,
     complete_login,
+    import_curl_session,
     load_portal_session,
     portal_session_filename,
     save_portal_session,
@@ -122,26 +126,77 @@ class HonorAuthStrategy(BaseAuthStrategy):
 
     def web_login(self, *, prompt_fn: Any = None, output_fn: Any = None,
                   interactive: bool = False) -> Any:
-        """第一段：CAS 链 + 取验证码图，抛 HonorCaptchaChallengeError。
+        """账密登录入口。
 
-        凭据缺失抛 AuthExpiredError。密码不落盘（submit_challenge 时再注入）。
+        T66.9 设备指纹直登：有 _fingerprint_getter 时一键直登——CAS 会话 →
+        hwmeta 提交 remoteLogin → complete_login → 落盘门户会话，全程不取
+        图片验证码、不落 pending、不抛挑战（12-22 实证：带合法 hwmeta 时
+        remoteLogin 直达密码校验层，图片码/极验均不再出现）。
+        无 getter 保留老两段式（取图挂起 → submit_challenge）；凭据缺失抛
+        AuthExpiredError；极验（指纹失效重采后仍失败）抛 GeeTestRequiredError
+        引导 cURL。密码不落盘（提交时注入）。
         """
-        if not (str(self._account.get("username") or "").strip()):
+        account = str(self._account.get("username") or "").strip()
+        if not account:
             raise AuthExpiredError(self.credentials_hint)
         try:
             sess = start_cas_session()
         except (HonorCasError, HonorPortalSessionError) as exc:
             raise AuthExpiredError(f"荣耀登录链路失败: {exc}") from exc
+
+        if self._fingerprint_getter is not None:
+            # ---- T66.9 指纹直登链（主路径）----
+            password = self._resolve_password()
+            if not password:
+                raise AuthExpiredError(
+                    "账号密码缺失或解密失败，请到账号设置重新保存密码")
+            hwmeta_len_holder = {"len": 0}
+
+            class _LenGetter:
+                """透传 getter，同时记录实际提交的 hwmeta 长度（日志用）。"""
+
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def __call__(self, platform: str) -> str:
+                    v = str(self._inner(platform) or "")
+                    hwmeta_len_holder["len"] = max(hwmeta_len_holder["len"], len(v))
+                    return v
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+            inner_getter = self._fingerprint_getter
+            self._fingerprint_getter = _LenGetter(inner_getter)
+            try:
+                callback = self._submit_login_with_fingerprint(
+                    sess, account, password, code="")
+            finally:
+                self._fingerprint_getter = inner_getter
+            portal = complete_login(sess, callback)
+            path = self.config_dir / portal_session_filename(
+                self.account_id or account)
+            save_portal_session(
+                portal, path, key=self._key(), account_id=self.account_id)
+            self._clear_pending()  # 清掉历史两段式残留，防 UI 恢复旧图码
+            logger.info(
+                "honor fingerprint direct login ok (user_id=%s, hwmeta len=%d)",
+                portal.user_id or "(unknown)", hwmeta_len_holder["len"])
+            return portal
+
+        # ---- 无指纹 getter：老两段式（图片码挂起；含 T61.3 极验预判）----
+        # T61.3：极验会话（type=1）不再展示「假图片码」死循环——直接引导
+        # cURL 导入（浏览器登录后复制请求），不取图、不挂起。
+        if sess.display_captcha_type == "1":
+            logger.info(
+                "honor session routed to geetest (displayCaptchaType=1); "
+                "skip fake image captcha, guide to browser login / cURL import"
+            )
+            raise GeeTestRequiredError()
         try:
             png, mime = fetch_captcha_image(sess)
         except HonorCasError as exc:
             raise AuthExpiredError(f"获取验证码图片失败: {exc}") from exc
-        # 极验路由提示（会话配置指示极验时仍尝试取图，失败则引导）
-        if sess.display_captcha_type == "1":
-            logger.info(
-                "honor session routed to geetest (displayCaptchaType=1); "
-                "image captcha endpoint still attempted"
-            )
         self._save_pending(sess)
         raise HonorCaptchaChallengeError(
             "请输入图片验证码",
@@ -193,7 +248,8 @@ class HonorAuthStrategy(BaseAuthStrategy):
         from providers.honor.cas_client import CaptchaRetryError
 
         try:
-            callback = submit_login(sess, str(account), password, code)
+            callback = self._submit_login_with_fingerprint(
+                sess, str(account), password, code)
         except CaptchaRetryError:
             # 验证码错：保留挂起会话（可重试，UI 提示重取图片）
             raise
@@ -213,6 +269,247 @@ class HonorAuthStrategy(BaseAuthStrategy):
         save_portal_session(portal, path, key=self._key(), account_id=self.account_id)
         self._clear_pending()
         return portal
+
+    # ------------------------------------------------------------------
+    # T66.4：hwmeta 指纹注入 + 极验自动重采（一次）
+    # ------------------------------------------------------------------
+
+    _fingerprint_getter: Any = None  # scheduler 注入（设备级缓存访问器）
+
+    def _resolve_hwmeta(self) -> str:
+        """取荣耀 hwmeta（注入的 getter → 缓存命中值；miss 时主动采集）。
+
+        T66.8a 修复：原设计只在「旧指纹失效」时重采，首次登录缓存空 →
+        hwmeta="" → 直接极验，采集器永远不被调用（组件就绪但登录仍失败）。
+        现在 cache miss 时调 getter.collect() 主动采集一次（浏览器已就绪时
+        成本约 9 秒首启 + 采集；未就绪时 collect 抛异常 → fallback 空串）。
+        """
+        getter = self._fingerprint_getter
+        if getter is None:
+            return ""
+        try:
+            cached = str(getter("honor") or "")
+        except Exception as exc:  # noqa: BLE001 - 指纹读取失败不阻断登录
+            logger.info("honor hwmeta resolve failed (fallback): %s", exc)
+            cached = ""
+        if cached:
+            return cached
+        # 首次登录：缓存空 → 主动采集（幂等；浏览器组件未就绪时抛异常 fallback）
+        _collect = getattr(getter, "collect", None)
+        if _collect is None:
+            return ""
+        try:
+            fresh = str(_collect("honor") or "")
+        except Exception as exc:  # noqa: BLE001 - 采失败走老语义（引导 cURL）
+            logger.info("honor hwmeta collect unavailable (fallback): %s", exc)
+            return ""
+        if fresh:
+            logger.info("honor hwmeta collected on first login (len=%d)",
+                        len(fresh))
+        return fresh
+
+    def _submit_login_with_fingerprint(self, sess: Any, account: str,
+                                       password: str, code: str) -> str:
+        """提交登录（带 hwmeta；10000004 → invalidate + 重采重试一次）。"""
+        hwmeta = self._resolve_hwmeta()
+        try:
+            return submit_login(sess, account, password, code,
+                                hwmeta=hwmeta)
+        except GeeTestRequiredError:
+            # 极验 = 指纹缺失/失效（T66.4 实证）。缓存里有旧指纹 → 失效重采重试一次
+            if not hwmeta:
+                raise  # 本来就没指纹 → 老语义（引导 cURL）
+            logger.info(
+                "honor login: geetest with stale hwmeta, invalidate & retry once")
+            getter = self._fingerprint_getter
+            if getter is None:
+                raise
+            try:
+                from fingerprint_cache import FingerprintUnavailableError
+                _invalidate = getattr(getter, "invalidate", None)
+                _collect = getattr(getter, "collect", None)
+                if _invalidate:
+                    _invalidate("honor")
+                fresh = _collect("honor") if _collect else None
+            except (FingerprintUnavailableError, Exception):  # noqa: BLE001
+                fresh = None
+            if not fresh:
+                raise
+            return submit_login(sess, account, password, code,
+                                hwmeta=str(fresh))
+
+    # ---------- T58.4 图库二次授权编排（登录流程第三步） ----------
+
+    def _gallery_marker_path(self) -> Path:
+        return self.config_dir / ga.GALLERY_AUTH_FILE
+
+    def _gallery_pending_path(self) -> Path:
+        return self.config_dir / ga.GALLERY_PENDING_FILE
+
+    def ensure_gallery_auth(self, *, auto_trigger_sms: bool = True,
+                            force: bool = False) -> dict[str, Any]:
+        """登录第三步/同步前编排：探测图库授权态，未授权触发短信挑战。
+
+        场景（T58.4 任务定案）：
+        - 登录流程第三步：complete_login 成功后 strategy 调本方法（auto_trigger_sms=True）
+          → 探测未授权 → 触发短信 + 挂起会话 → UI 展示输码（连续第三步体验）
+        - 同步前探测：daemon 每轮调（auto_trigger_sms=False，不在后台发短信）
+          → 失效 → 返回状态由调度层停 daemon + 标记（对齐 T52 auth_paused 模式）
+        - T64.5：force=True 显式强制触发（用户确认后绕过 5 分钟冷却，日志留痕）
+
+        Returns: {authorized, masked_phone?, triggered?}
+        """
+        portal = self.get_session_if_present()
+        if portal is None:
+            return {"authorized": False, "need_login": True}
+
+        probe = ga.probe_gallery_auth(portal)
+        if probe.get("authorized"):
+            ga.save_gallery_auth_marker(self._gallery_marker_path(),
+                                        authorized=True)
+            logger.info("honor gallery auth: probe ok (already authorized)")
+            return {"authorized": True}
+        if probe.get("session_expired"):
+            # 会话 401（User is not logged in）≠ 图库未授权——底层登录态已失效，
+            # 旧授权标记不可信：明确引导重新登录（T64.8 缺陷 A 修复）。
+            logger.info("honor gallery auth: portal session expired (401)")
+            return {"authorized": False, "need_login": True,
+                    "session_expired": True}
+        if probe.get("unknown"):
+            # 网络异常不误报失效——保持现状
+            marker = ga.load_gallery_auth_marker(self._gallery_marker_path())
+            return {"authorized": bool(marker and marker.get("authorized")),
+                    "unknown": True}
+
+        # 确定性未授权（403/40014）
+        logger.info(
+            "honor gallery auth: challenge detected (auto=%s)", auto_trigger_sms,
+        )
+        if not auto_trigger_sms:
+            ga.save_gallery_auth_marker(self._gallery_marker_path(),
+                                        authorized=False)
+            return {"authorized": False, "need_reauth": True}
+
+        # T63.3：防风控——两次短信触发间隔须 > 5 分钟。冷却时间点落 pending
+        # created_at，进程重启后依然有效；冷却中不再发 getSmsCode。
+        # T64.5：force=True（用户显式强制重发）时绕过冷却。
+        if not force:
+            remaining = ga.gallery_sms_cooldown_remaining(self._gallery_pending_path())
+            if remaining > 0:
+                logger.info(
+                    "honor gallery auth: sms cooldown active (remaining=%ss)", remaining
+                )
+                return {"authorized": False, "triggered": False,
+                        "cooldown_remaining_sec": remaining,
+                        "masked_phone": self._masked_phone()}
+        if force:
+            logger.info("honor gallery auth: forced_resend (bypassing cooldown)")
+
+        # 登录第三步：触发短信 + 挂起
+        sms = ga.trigger_gallery_sms(portal)
+        masked = self._masked_phone()
+        logger.info(
+            "honor gallery auth: sms triggered (auto=%s masked=%s ok=%s)",
+            auto_trigger_sms, masked, sms.get("ok"),
+        )
+        if sms.get("ok"):
+            # T64.2：真实发码成功 → 统一 guard 记录（供跨平台冷却读取）
+            from providers import sms_guard
+            sms_guard.record_sms_sent(
+                "honor", self.config_dir, channel="sms")
+        ga.save_gallery_pending(
+            self._gallery_pending_path(), masked,
+            dict(portal.cookies),  # cookies 是扁平 dict（非 CookieJar），不可按 c.name 迭代
+        )
+        return {"authorized": False, "triggered": sms.get("ok", False),
+                "masked_phone": masked}
+
+    def _masked_phone(self) -> str:
+        """脱敏手机号（登录账号是手机号时；否则返回账号前缀）。"""
+        acc = str(self._account.get("username") or "")
+        if len(acc) >= 11 and acc.isdigit():
+            return f"{acc[:3]}******{acc[-2:]}"
+        return acc[:6] + "***" if acc else ""
+
+    def submit_gallery_code(self, code: str) -> dict[str, Any]:
+        """图库授权第三步：真实 POST smsCodeCheck → queryAlbum 轻探验收闭环（T63.2）。
+
+        流程：6 位码校验 → 挂起 TTL 校验 → 真实提交 → 轻探验收 → 授权标记落盘。
+        失败按 kind 分类（invalid_format/expired/invalid/network/rejected/
+        no_session/not_effective），验证码只走请求体——不落盘、不进日志。
+        """
+        code = str(code or "").strip()
+        if not (code.isdigit() and len(code) == 6):
+            return {"ok": False, "kind": "invalid_format",
+                    "detail": "验证码格式应为 6 位数字"}
+
+        try:
+            pending = ga.load_gallery_pending(self._gallery_pending_path())
+        except ga.HonorGalleryAuthError as exc:
+            return {"ok": False, "kind": getattr(exc, "kind", "expired"),
+                    "detail": str(exc)}
+        portal = self.get_session_if_present()
+        if portal is None:
+            return {"ok": False, "kind": "no_session",
+                    "detail": "门户会话不可用，请重新登录"}
+
+        try:
+            submitted = ga.submit_gallery_code(portal, code)
+        except ga.HonorGalleryAuthError as exc:
+            kind = getattr(exc, "kind", "protocol")
+            # 日志只记分类，绝不记验证码明文
+            logger.info("honor gallery auth: smsCodeCheck rejected (kind=%s)", kind)
+            return {"ok": False, "kind": kind,
+                    "detail": f"{exc}；请重试或重新触发短信"}
+        if not submitted.get("ok"):
+            return {"ok": False,
+                    "kind": submitted.get("kind", "invalid_format"),
+                    "detail": str(submitted.get("detail") or "验证码格式错误")}
+
+        # 确认接口已接受 → 轻探 queryAlbum 验收授权态是否真的激活
+        probe = ga.probe_gallery_auth(portal)
+        if probe.get("authorized"):
+            ga.save_gallery_auth_marker(
+                self._gallery_marker_path(), authorized=True,
+                masked_phone=pending.get("masked_phone", ""),
+            )
+            self._gallery_pending_path().unlink(missing_ok=True)
+            logger.info("honor gallery auth: smsCodeCheck accepted, queryAlbum ok")
+            return {"ok": True, "detail": "图库授权成功"}
+        if probe.get("unknown"):
+            return {"ok": False, "kind": "network",
+                    "detail": "验证码已提交，但网络异常无法确认授权，请稍后重试"}
+        logger.info("honor gallery auth: smsCodeCheck ok but queryAlbum still 403")
+        return {"ok": False, "kind": "not_effective",
+                "detail": "验证码已提交，但图库授权尚未生效，请稍后重试或重新触发短信"}
+
+    def gallery_auth_status(self) -> dict[str, Any]:
+        """授权态快照（前端徽章态：已授权/待授权/已失效/登录过期）。
+
+        徽章必须反映真实状态：会话 401 时旧标记不可信（缺陷 A）——
+        有会话文件时先轻探，session_expired 单列 session_expired 态；
+        无会话文件/探测网络异常时回退磁盘标记（不误报）。
+        """
+        marker = ga.load_gallery_auth_marker(self._gallery_marker_path())
+        pending_exists = self._gallery_pending_path().exists()
+        portal = self.get_session_if_present()
+        if portal is not None:
+            probe = ga.probe_gallery_auth(portal)
+            if probe.get("session_expired"):
+                return {"state": "session_expired",
+                        "masked_phone": (marker or {}).get("masked_phone", "")}
+            if probe.get("authorized"):
+                return {"state": "authorized",
+                        "authorized_at": (marker or {}).get("authorized_at"),
+                        "masked_phone": (marker or {}).get("masked_phone", "")}
+            # 403/40014（未授权）或 unknown（网络异常）：回退磁盘标记形态
+        if marker is None:
+            return {"state": "pending" if pending_exists else "none"}
+        if marker.get("authorized"):
+            return {"state": "authorized",
+                    "authorized_at": marker.get("authorized_at"),
+                    "masked_phone": marker.get("masked_phone", "")}
+        return {"state": "expired", "masked_phone": marker.get("masked_phone", "")}
 
     def is_valid(self) -> bool:
         """门户会话文件存在且可解密（不触发网络探活）。"""
@@ -307,6 +604,25 @@ class HonorAuthStrategy(BaseAuthStrategy):
     # ------------------------------------------------------------------
     # AuthStrategy 协议其余成员（Phase 1 保守默认）
     # ------------------------------------------------------------------
+
+    def import_session(self, curl_text: str) -> Any:
+        """T62.2：从浏览器 cURL 导入门户会话（对齐华为保底通道）。
+
+        解析 cURL → 校验 hc_CSRF_Token → 心跳探活 → 加密落盘。
+        登录态来自真实浏览器（极验由人过），应用侧只承接会话，不碰验证码。
+        """
+        account = str(self._account.get("username") or "")
+        try:
+            portal = import_curl_session(curl_text, user_id=account)
+        except HonorPortalSessionError as exc:
+            raise AuthExpiredError(f"荣耀 cURL 导入失败: {exc}") from exc
+        path = self._portal_path()
+        save_portal_session(portal, path, key=self._key(), account_id=self.account_id)
+        logger.info(
+            "honor cURL session imported (user_id=%s, cookies=%d, tgt=%s)",
+            portal.user_id or "(unknown)", len(portal.cookies), portal.tgt_cookie_names,
+        )
+        return portal
 
     def has_credentials(self) -> bool:
         return bool(str(self._account.get("username") or "").strip())
@@ -442,31 +758,127 @@ HONOR_CAPABILITIES = ProviderCapabilities(
     platform="honor",
     display_name="荣耀云相册",
     supports_web_login_2fa=True,      # 两段式（图片验证码）
-    supports_curl_import=False,       # Phase 1 先聚焦验证码登录；cURL 导入后置
+    supports_curl_import=True,        # T62.2：浏览器 cURL 导入（华为同款保底通道，极验环境的稳定路线）
     supports_qr_login=False,
     supports_delete=False,
     supports_burst_expansion=False,
     supports_metadata_enrich=False,
-    supports_favorites_filter=False,
+    supports_favorites_filter=True,   # T58.3：isHwFavorite 实测存在（增补九）
     supports_live_photo_mov=False,
     supports_gallery_stats=False,
 )
 
 
 def make_honor_provider(auth_manager: AuthManager, account: dict[str, Any] | None = None) -> Any:
-    """Provider 工厂（Phase 1 无数据面；返回占位供注册表兼容）。"""
+    """Provider 工厂（T58.3 数据面：HonorProvider 实装）。
+
+    引擎侧经 strategy 的门户会话（cookie opener）调 gallery_client 四 API；
+    下载走 fileproxy（cloud.honor.com 域，fileName + cookie 直传，.aspart 分片
+    由引擎 sync 层管理——provider 只提供字节流写 part）。
+    """
     account = account or {}
 
-    class _HonorProviderStub:
-        """数据面占位：T58 实现图库接口前的临时形态。"""
+    class HonorProvider:
+        """荣耀云数据面 Provider（对齐 XiaomiProvider 形态）。"""
 
         platform = "honor"
         account_id = str(account.get("id") or "")
 
-        def heartbeat_check(self) -> bool:  # pragma: no cover - stub
-            return False
+        def _session(self) -> Any:
+            """取当前门户会话（engine 挂在 auth_manager 上的活跃会话）。"""
+            sess = auth_manager.active_honor_session(self.account_id) \
+                if hasattr(auth_manager, "active_honor_session") else None
+            if sess is None:
+                from providers.honor.portal_session import HonorPortalSessionError
+                raise HonorPortalSessionError(
+                    "荣耀门户会话不可用——请先完成登录（含图库授权第三步）"
+                )
+            return sess
 
-    return _HonorProviderStub()
+        def heartbeat_check(self) -> bool:
+            """探活：门户心跳（复用 portal_session 心跳链）。"""
+            try:
+                from providers.honor import portal_session as ps
+                sess = self._session()
+                return ps._heartbeat_ok(sess) if hasattr(ps, "_heartbeat_ok") else True
+            except Exception:  # noqa: BLE001 - 探活失败统一 False
+                return False
+
+        def list_albums(self, *, include_stats: bool = False) -> list:
+            """相册列表（queryAlbum → AlbumInfo；default-album-1 虚拟相册含）。"""
+            from providers.honor import gallery_client as gc
+            return gc.list_albums(self._session())
+
+        def list_files(self, album_id: str = "", *, date: str = "",
+                       current_num: int = 0, count: int = 20) -> dict:
+            """文件列表：优先按日（含相册外照片——增补九 §6 定案遍历策略），
+            album_id 直查作为兼容路径。"""
+            from providers.honor import gallery_client as gc
+            if date:
+                return gc.list_files_by_date(self._session(), date,
+                                              current_num=current_num, count=count)
+            if album_id:
+                # albumId 维度：借 queryFileInfo albumId 参数（实测同 date 形态）
+                import urllib.parse
+                from providers.honor import cas_client as hc
+                url = (hc.PORTAL_BASE + "/portal/gallery/queryFileInfo"
+                       f"?currentNum={current_num}&count={count}"
+                       f"&albumId={urllib.parse.quote(album_id)}"
+                       f"&timestamp={int(__import__('time').time() * 1000)}&langCode=zh-cn")
+                data = gc._get_json(self._session(), url)
+                d = data.get("data") or {}
+                from hwcloudpd.models import MediaStub
+                items = [MediaStub(
+                    unique_id=str(it.get("uniqueId") or ""),
+                    album_id=str(it.get("albumId") or ""),
+                    album_name="",
+                    file_type=str(it.get("fileType") or "1"),
+                    create_time_ms=int(it.get("datetaken") or 0),
+                    is_fav=int(it.get("isHwFavorite") or 0),
+                ) for it in (d.get("itemList") or []) if it.get("uniqueId")]
+                return {"items": items, "has_next": bool(d.get("hasNext")),
+                        "current_num": int(d.get("currentNum") or current_num)}
+            raise ValueError("list_files 需要 date 或 album_id 参数")
+
+        def download_to_part(self, url: str, part_path: Path) -> dict:
+            """下载原图字节流写 part（url = fileproxy 下载 URL）。
+
+            带 cookie 直传（hc_CSRF_Token + 网关 cookie 经门户会话 opener）；
+            Range 续传/416 重下/校验由引擎 sync 层管理。
+            Returns: {ok, size}
+            """
+            from providers.honor import cas_client as hc
+            from providers.honor import gallery_client as gc
+            sess = self._session()
+            part_path.parent.mkdir(parents=True, exist_ok=True)
+            req = urllib.request.Request(url, method="GET", headers={
+                "User-Agent": hc.USER_AGENT,
+                "Csrftoken": sess.csrf_token,
+                "Referer": hc.PORTAL_BASE + "/album/timePhoto",
+            })
+            try:
+                with sess._opener.open(req, timeout=120) as resp:
+                    total = 0
+                    with open(part_path, "wb") as f:
+                        while True:
+                            chunk = resp.read(64 * 1024)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            total += len(chunk)
+                return {"ok": True, "size": total}
+            except urllib.error.HTTPError as exc:
+                return {"ok": False, "size": 0,
+                        "detail": f"下载 HTTP {exc.code}"}
+            except (urllib.error.URLError, OSError) as exc:
+                return {"ok": False, "size": 0, "detail": str(exc)[:120]}
+
+        def get_download_url(self, cloud_path: str, file_name: str) -> str:
+            """构造 fileproxy 下载 URL（引擎 sync 拿到后回传 download_to_part）。"""
+            from providers.honor import gallery_client as gc
+            return gc.fileproxy_download_url(cloud_path, file_name)
+
+    return HonorProvider()
 
 
 def make_honor_auth_strategy(auth_manager: AuthManager, account: dict[str, Any] | None = None) -> HonorAuthStrategy:

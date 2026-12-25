@@ -16,6 +16,7 @@ import base64
 import binascii
 import logging
 import os
+import random
 import re
 import shutil
 import threading
@@ -35,6 +36,7 @@ from app_runtime import (
     _PASSWORD_MASK,
     derive_photos_dir,
     generate_account_id,
+    is_dev_mode,
     migrate_config_v1_to_v2,
     resolve_storage_dir,
     validate_account,
@@ -46,6 +48,150 @@ from fnos_openapi import query_authorized_dirs
 from identity import Requestor, current_requestor
 
 logger = logging.getLogger("albumsync.scheduler")
+
+
+def status_ok(res: dict) -> bool:
+    """T64.5 辅助：登录结果状态是否成功/进入挑战（非错误即视为推进）。"""
+    status = str((res or {}).get("status") or "")
+    return status in ("ok", "2fa_required", "captcha_required")
+
+
+# ---------------------------------------------------------------------------
+# T66.5 LoginQueue：全应用统一登录编排（平台无关）
+# ---------------------------------------------------------------------------
+
+LOGIN_BATCH_INTERVAL_MIN = 30.0   # 批间隔下限（秒）
+LOGIN_BATCH_INTERVAL_MAX = 90.0   # 批间隔上限（分批拟人）
+LOGIN_FAILURE_BACKOFF_SEC = 1800  # 登录失败退避 30 分钟
+
+
+class _LoginTask:
+    """登录任务（handler 平台自治；queue 只管顺序）。"""
+
+    __slots__ = ("account_id", "priority", "handler", "enqueued_at",
+                 "label", "resumed")
+
+    def __init__(self, account_id: str, priority: int, handler, label: str):
+        self.account_id = account_id
+        self.priority = priority          # 0=手动（用户在等） 10=自动重登
+        self.handler = handler            # Callable[[], dict] 登录逻辑
+        self.enqueued_at = time.time()
+        self.label = label
+        self.resumed = False              # yield 重入（用户已等，跳批间隔）
+
+
+class LoginQueue:
+    """全局串行登录队列：手动优先、批间隔拟人、失败退避。
+
+    平台无关：任务自带 handler（web_login/自动重登各自包装）；
+    yield 语义由 handler 返回 {status:"awaiting_input"} 实现——
+    该任务视为「暂挂」，重新入队尾等待用户事件（输码/扫码完成后再触发）。
+    """
+
+    def __init__(self) -> None:
+        self._tasks: list[_LoginTask] = []
+        self._lock = threading.Lock()
+        self._running = False
+        self._last_finish_at = 0.0
+        self._backoff_until: dict[str, float] = {}  # account_id → 退避截止
+
+    def submit(self, account_id: str, handler, *, manual: bool = True,
+               label: str = "") -> dict:
+        """入队并（若空闲）触发消费。返回 {queued, backoff_remaining_sec}。"""
+        now = time.time()
+        with self._lock:
+            until = self._backoff_until.get(account_id, 0.0)
+            if until > now:
+                return {"queued": False,
+                        "backoff_remaining_sec": int(until - now)}
+            priority = 0 if manual else 10
+            self._tasks.append(_LoginTask(account_id, priority, handler,
+                                          label or f"login-{account_id}"))
+            self._tasks.sort(key=lambda t: (t.priority, t.enqueued_at))
+        self._kick()
+        return {"queued": True}
+
+    def _kick(self) -> None:
+        """空闲则起 worker 线程消费（已跑则由循环自续）。"""
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+        threading.Thread(target=self._worker, daemon=True,
+                         name="login-queue").start()
+
+    def _worker(self) -> None:
+        while True:
+            with self._lock:
+                if not self._tasks:
+                    self._running = False
+                    # 双检：退出瞬间可能有新任务入队（submit 的 kick 因
+                    # _running=True 被跳过）→ 重新置位并继续消费
+                    if self._tasks:
+                        self._running = True
+                    else:
+                        return
+                task = self._tasks.pop(0)
+            # 批间隔（拟人）：批量/自动重登场景节流。手动任务（用户在屏幕前
+            # 等待）与 yield 重入任务跳过——首响应优先。
+            if self._last_finish_at > 0 and not task.resumed \
+                    and task.priority != 0:
+                gap = random.uniform(LOGIN_BATCH_INTERVAL_MIN,
+                                     LOGIN_BATCH_INTERVAL_MAX)
+                time.sleep(min(gap, 90.0))
+            try:
+                result = task.handler() or {}
+            except Exception as exc:  # noqa: BLE001 - handler 异常按失败退避
+                logger.warning("login queue task failed (%s): %s",
+                               task.label, exc)
+                result = {"status": "error"}
+            self._last_finish_at = time.time()
+            status = str(result.get("status") or "")
+            if status == "awaiting_input":
+                # yield：等用户输码/扫码 → 重入队尾（低优先级，让后续账号先走）
+                with self._lock:
+                    task.priority = 10
+                    task.enqueued_at = time.time()
+                    task.resumed = True
+                    self._tasks.append(task)
+                continue
+            if status in ("error", "auth_expired"):
+                self._backoff_until[task.account_id] = (
+                    time.time() + LOGIN_FAILURE_BACKOFF_SEC)
+                logger.info("login queue: backoff armed for %s (30min)",
+                            task.account_id)
+
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "pending": len(self._tasks),
+                "running": self._running,
+                "backoff": {
+                    k: int(v - time.time())
+                    for k, v in self._backoff_until.items() if v > time.time()
+                },
+            }
+
+
+# 模块级单例（server 生命周期内唯一）
+_login_queue = LoginQueue()
+
+
+def get_login_queue() -> LoginQueue:
+    return _login_queue
+
+
+_finger_cache_instance = None
+
+
+def _get_fingerprint_cache(pkgvar: Path):
+    """T66.5：设备指纹缓存单例（PKGVAR 目录；懒加载）。"""
+    global _finger_cache_instance
+    if _finger_cache_instance is None:
+        from fingerprint_cache import DeviceFingerprintCache
+        _finger_cache_instance = DeviceFingerprintCache(
+            Path(pkgvar) / "chromium")
+    return _finger_cache_instance
 
 
 class SchedulerManager:
@@ -264,6 +410,7 @@ class SchedulerManager:
             visible_ids = {a["id"] for a in self._visible_accounts(cfg)}
             # T52.2：批量拉一次授权根清单（TTL 缓存），对每个账号纯判定，避免 N 次 API
             auth_roots, auth_query_ok = self._cached_auth_roots()
+            dup_counts = self._duplicate_counts(cfg)  # T70.1 角标
             items = []
             for account in cfg["accounts"]:
                 if account["id"] not in visible_ids:
@@ -287,6 +434,8 @@ class SchedulerManager:
                     verdict = fnos_openapi.check_dir_against_roots(
                         pd, auth_roots, default_pkgvar=str(self.pkgvar))
                     item["photos_dir_valid"] = verdict["authorized"]
+                if account["id"] in dup_counts:
+                    item["duplicate_count"] = dup_counts[account["id"]]
                 items.append(item)
             return items
 
@@ -406,27 +555,121 @@ class SchedulerManager:
                 "account": self._mask_account(data),
             }
 
+    # ---------- T70.1 重复账号判定与互斥 ----------
+
+    @staticmethod
+    def _dup_key(account: dict[str, Any]) -> str | None:
+        """重复判定键：platform + username（trim 后精确）。
+
+        username 为空（纯 cURL 形态）不参与判重 → None。
+        """
+        username = str(account.get("username") or "").strip()
+        if not username:
+            return None
+        return f"{str(account.get('platform') or '')}|{username}"
+
+    def duplicate_group(self, account_id: str) -> list[dict[str, Any]]:
+        """同键重复账号组（含自身；不可见账号已过滤）。
+
+        返回逐项：id/name/enabled/photos_dir/last_sync_at（关联卡渲染用）。
+        """
+        with self._lock:
+            cfg = self._load_cfg()
+            account = self._require_visible_account(cfg, account_id)
+            key = self._dup_key(account)
+            if key is None:
+                return [self._dup_item(account, cfg)]
+            items = []
+            for a in self._visible_accounts(cfg):
+                if self._dup_key(a) == key:
+                    items.append(self._dup_item(a, cfg))
+            return items
+
+    def _dup_item(self, account: dict[str, Any],
+                  cfg: dict[str, Any]) -> dict[str, Any]:
+        rt = self._runtimes.get(account["id"])
+        last_sync = None
+        if rt is not None:
+            try:
+                last_sync = (rt.summary() or {}).get("last_sync_at")
+            except Exception:  # noqa: BLE001
+                last_sync = None
+        return {
+            "id": account["id"],
+            "name": account.get("name") or account["id"],
+            "platform": account.get("platform"),
+            "enabled": bool(account.get("enabled")),
+            "username": account.get("username") or "",
+            "photos_dir": account.get("photos_dir") or "",
+            "last_sync_at": last_sync,
+        }
+
+    def _duplicate_counts(self, cfg: dict[str, Any]) -> dict[str, int]:
+        """T70.1：账号 id → 同键总数（列表角标用；含自身，故 count=1 不显示）。"""
+        counts: dict[str, int] = {}
+        for a in self._visible_accounts(cfg):
+            key = self._dup_key(a)
+            if key is None:
+                continue
+            counts[key] = counts.get(key, 0) + 1
+        return {
+            a["id"]: counts[self._dup_key(a)]
+            for a in self._visible_accounts(cfg)
+            if self._dup_key(a) is not None and counts.get(self._dup_key(a), 0) > 1
+        }
+
     def set_account_enabled(self, account_id: str, enabled: bool) -> dict[str, Any]:
         with self._lock:
             cfg = self._load_cfg()
             account = self._require_visible_account(cfg, account_id)  # 非 owner 404（T30.4）
+            auto_disabled: list[str] = []
+            if enabled:
+                # T70.1 启用互斥：同键已启用兄弟先停用（含停 daemon）
+                key = self._dup_key(account)
+                if key is not None:
+                    for a in cfg["accounts"]:
+                        if (a["id"] != account_id and a.get("enabled")
+                                and self._dup_key(a) == key
+                                and self._is_visible(a, current_requestor())):
+                            a["enabled"] = False
+                            a.pop("auth_paused_by_dir", None)
+                            auto_disabled.append(a["id"])
             account["enabled"] = bool(enabled)
+            account.pop("auth_paused_by_dir", None)
             try:
                 self._persist(cfg)
             except Exception as exc:
                 return {"status": "error", "message": f"写入配置失败: {exc}"}
             self._hot_reload_account(account_id)
+            for aid in auto_disabled:
+                self._hot_reload_account(aid)
+            message = "账号已启用" if enabled else "账号已停用"
+            if auto_disabled:
+                names = []
+                for a in cfg["accounts"]:
+                    if a["id"] in auto_disabled:
+                        names.append(a.get("name") or a["id"])
+                message = f"账号已启用；已自动停用 {len(auto_disabled)} 个重复账号（{'、'.join(names)}）"
             return {
                 "status": "ok",
-                "message": "账号已启用" if enabled else "账号已停用",
+                "message": message,
+                "auto_disabled": auto_disabled,
                 "account": self._mask_account(account),
             }
 
     def delete_account(self, account_id: str) -> dict[str, Any]:
-        """删除账号：停 daemon → 移除注册表 → 删配置 → 删账号目录（photos_dir 用户数据不动）。"""
+        """删除账号：停 daemon → 移除注册表 → 删配置 → 删账号目录（photos_dir 用户数据不动）。
+
+        T70.1 护栏：启用中账号禁止删除（返回 busy → HTTP 409「请先停用」）。
+        """
         with self._lock:
             cfg = self._load_cfg()
             account = self._require_visible_account(cfg, account_id)  # 非 owner 404（T30.4）
+            if account.get("enabled"):
+                return {
+                    "status": "busy",
+                    "message": "该账号正在启用中，请先停用后再删除",
+                }
             rt = self._runtimes.pop(account_id, None)
             if rt is not None:
                 rt.stop()
@@ -462,8 +705,177 @@ class SchedulerManager:
     def tail_logs(self, account_id: str, lines: int = 200) -> list[str]:
         return self._require_runtime(account_id).tail_logs(lines)
 
-    def web_login(self, account_id: str) -> dict[str, Any]:
-        return self._require_runtime(account_id).web_login()
+    def web_login(self, account_id: str, *, via_queue: bool = False) -> dict[str, Any]:
+        """账密登录入口。
+
+        T66.5：via_queue=True 走统一登录队列（手动优先/批间隔/退避）；
+        False = 直连（兼容既有 UI 立等结果的两段式交互——挑战/验证码
+        面板是同步 UI 流，队列化用于批量/自动重登场景）。
+        """
+        rt = self._require_runtime(account_id)
+        self._inject_fingerprint_getter(rt)
+        if not via_queue:
+            return rt.web_login()
+        queue = get_login_queue()
+        res = queue.submit(
+            account_id, lambda: rt.web_login(), manual=True,
+            label=f"web-login-{account_id}")
+        if not res.get("queued"):
+            wait = int(res.get("backoff_remaining_sec") or 0)
+            return {"status": "error",
+                    "message": f"登录失败退避中（约 {max(wait // 60, 1)} 分钟后可重试）"}
+        return {"status": "queued"}
+
+    def _inject_fingerprint_getter(self, rt: AccountRuntime) -> None:
+        """T66.5/T66.3：荣耀 strategy 注入设备指纹 getter（幂等）。
+
+        getter 组合：缓存命中直返 → miss 时（登录流程内）按需采集。
+        注入失败静默（指纹缺失走极验 fallback，不影响既有路径）。
+        """
+        strategy = getattr(rt, "strategy", None)
+        if strategy is None or getattr(strategy, "_fingerprint_getter", None):
+            return
+        if str(getattr(rt, "platform", "") or "") != "honor":
+            return
+
+        class _HonorFingerprintGetter:
+            """缓存读 + invalidate/collect 委托（fingerprint_cache 单例）。"""
+
+            def __init__(self, cache, idle_timeout: float, pkgvar: Path):
+                self._cache = cache
+                self._idle_timeout = idle_timeout
+                self._pkgvar = Path(pkgvar)
+
+            def __call__(self, platform: str) -> str:
+                return self._cache.get_hwmeta(platform) or ""
+
+            def invalidate(self, platform: str) -> None:
+                self._cache.invalidate(platform)
+
+            def collect(self, platform: str) -> str:
+                from browser_manager import get_manager, resolve_executable
+                exe = resolve_executable(self._chromium_dir())
+                return self._cache.collect(
+                    platform, get_manager(
+                        self._idle_timeout, executable_path=exe,
+                        pw_lib_site=self._pw_lib_site()))
+
+            def _chromium_dir(self) -> Path:
+                return self._pkgvar / "chromium"
+
+            def _pw_lib_site(self) -> Path:
+                from pw_installer import pw_lib_dir
+                return pw_lib_dir(self._pkgvar)
+
+        try:
+            cache = _get_fingerprint_cache(self.pkgvar)
+            cfg = self.app_config.load()
+            timeout = float((cfg.get("settings") or {}).get(
+                "headless_idle_timeout_sec") or 300)
+            strategy._fingerprint_getter = _HonorFingerprintGetter(
+                cache, timeout, self.pkgvar)
+        except Exception as exc:  # noqa: BLE001 - 注入失败走 fallback
+            logger.info("fingerprint getter inject skipped: %s", exc)
+
+    def login_queue_status(self) -> dict:
+        """T66.7 状态 API 数据源。"""
+        return get_login_queue().status()
+
+    # ------------------------------------------------------------------
+    # T66.7：浏览器登录组件状态 / 下载触发
+    # ------------------------------------------------------------------
+
+    def _chromium_dir(self) -> Path:
+        return self.pkgvar / "chromium"
+
+    def browser_component_status(self) -> dict:
+        """聚合：Python 库安装态 + Chromium 下载态 + 指纹缓存 + 登录队列。"""
+        from chromium_dl import chromium_status
+        from browser_manager import get_manager
+        from pw_installer import pw_status
+        status: dict[str, Any] = {
+            "python_lib": pw_status(self.pkgvar),
+            "chromium": chromium_status(self._chromium_dir()),
+        }
+        try:
+            cache = _get_fingerprint_cache(self.pkgvar)
+            status["fingerprint"] = cache.status()
+        except Exception as exc:  # noqa: BLE001
+            status["fingerprint"] = {"error": str(exc)[:80]}
+        try:
+            cfg = self.app_config.load()
+            idle = float((cfg.get("settings") or {}).get(
+                "headless_idle_timeout_sec") or 300)
+            from browser_manager import resolve_executable
+            from pw_installer import pw_lib_dir
+            status["browser"] = get_manager(
+                idle, executable_path=resolve_executable(self._chromium_dir()),
+                pw_lib_site=pw_lib_dir(self.pkgvar),
+            ).status()
+        except Exception as exc:  # noqa: BLE001
+            status["browser"] = {"error": str(exc)[:80]}
+        status["queue"] = get_login_queue().status()
+        return status
+
+    def browser_install(self) -> dict:
+        """触发组件安装/重装（幂等）：pip 库 → Chromium 两段串行（T67.3/T68.3）。
+
+        后台线程执行（pip ~50MB + Chromium ~110MB），进度经 browser/status
+        轮询（python_lib 态 + chromium .part 大小）。
+        T68.3 stale 语义：指纹不匹配（升级后版本错配）→ 清 lib/+chromium/
+        全量重装（用户数据零触碰）；幂等跳过条件升级为「installed+ready+
+        指纹匹配」——stale 态不再被跳过。
+        """
+        from chromium_dl import ChromiumDownloadError, chromium_status
+        from pw_installer import pw_status
+        lib_st = pw_status(self.pkgvar)
+        chr_st = chromium_status(self._chromium_dir())
+        if lib_st.get("state") == "installed" and chr_st.get("state") == "ready":
+            return {"status": "ok", "state": "ready",
+                    "message": "登录组件已就绪"}
+        if lib_st.get("state") == "installing" or chr_st.get("state") == "downloading":
+            return {"status": "ok", "state": "installing",
+                    "message": "安装/下载进行中"}
+        stale = (lib_st.get("state") == "stale"
+                 or chr_st.get("state") == "stale")
+
+        def _purge_components() -> None:
+            """stale 重装前清空组件目录（只动 lib/chromium，用户数据零触碰）。"""
+            import shutil
+            for comp in ("lib", "chromium"):
+                d = self.pkgvar / comp
+                if d.exists():
+                    logger.info("stale reinstall: purging %s", d)
+                    shutil.rmtree(d, ignore_errors=True)
+
+        def _worker():
+            if stale:
+                _purge_components()
+            # ① pip 库（官方工具 --target 应用隔离；失败不继续 chromium）
+            try:
+                from pw_installer import ensure_installed
+                ensure_installed(self.pkgvar)
+                logger.info("pw library install completed")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("pw library install failed: %s", exc)
+                return
+            # ② Chromium 二进制（竞速下载）
+            try:
+                from chromium_dl import download_chromium
+                download_chromium(self._chromium_dir())
+                logger.info("chromium download completed")
+            except ChromiumDownloadError as exc:
+                logger.warning("chromium download failed: %s", exc)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("chromium download unexpected: %s", exc)
+
+        threading.Thread(target=_worker, daemon=True,
+                         name="browser-install").start()
+        msg = ("组件版本不匹配，已开始重新安装（升级后自动一致化）" if stale
+               else "已开始安装（Python 库约50MB → Chromium约110MB）")
+        state = "reinstalling" if stale else "installing"
+        return {"status": "ok", "state": state, "stale": stale,
+                "message": msg}
 
     def refresh_captcha(self, account_id: str) -> dict[str, Any]:
         """刷新图片验证码（T57.6 荣耀两段式「换一张」）。"""
@@ -471,6 +883,90 @@ class SchedulerManager:
 
     def submit_2fa(self, account_id: str, code: str) -> dict[str, Any]:
         return self._require_runtime(account_id).submit_2fa(code)
+
+    def gallery_sms_submit(self, account_id: str, code: str) -> dict[str, Any]:
+        """T58.5 登录第三步：提交图库短信验证码。"""
+        return self._require_runtime(account_id).gallery_sms_submit(code)
+
+    def gallery_sms_resend(self, account_id: str) -> dict[str, Any]:
+        """T58.5 重发图库短信（重新触发 ensure_gallery_auth）。"""
+        rt = self._require_runtime(account_id)
+        ensure = getattr(rt.strategy, "ensure_gallery_auth", None)
+        if ensure is None:
+            return {"status": "error", "message": "当前平台不支持图库授权"}
+        try:
+            res = ensure(auto_trigger_sms=True)
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "error", "message": str(exc)[:120]}
+        remaining = int(res.get("cooldown_remaining_sec") or 0)
+        if remaining > 0:
+            minutes, seconds = divmod(remaining, 60)
+            return {"status": "cooldown", "gallery": res,
+                    "cooldown_remaining_sec": remaining,
+                    "message": f"请 {minutes} 分 {seconds:02d} 秒后重试"}
+        return {"status": "ok", "gallery": res}
+
+    def force_sms_resend(self, account_id: str) -> dict[str, Any]:
+        """T64.5 强制触发验证码（绕统一冷却；用户已在前端确认风控风险）。
+
+        分平台 dispatch：
+        - honor：ensure_gallery_auth(force=True)——strategy 侧绕冷却直发
+        - huawei / icloud：重走 web_login（登录链重新触发挑战与发码）；
+          冷却中时以线程本地标记放行 guard（强制语义），未冷却与普通登录无异
+        - xiaomi：password_login_start(force_sms=True) 重走密码登录发码
+
+        所有路径统一 forced_resend 日志留痕（含平台与账号 id，不含敏感值）。
+        """
+        rt = self._require_runtime(account_id)
+        platform = str(getattr(rt, "platform", "") or "")
+        logger.info("forced_resend platform=%s account=%s", platform, account_id)
+        try:
+            if platform == "honor":
+                ensure = getattr(rt.strategy, "ensure_gallery_auth", None)
+                if ensure is None:
+                    return {"status": "error",
+                            "message": "当前平台不支持图库授权"}
+                res = ensure(auto_trigger_sms=True, force=True)
+                return {"status": "ok", "gallery": res, "forced": True}
+            if platform == "xiaomi":
+                res = rt.password_login_start({"force_sms": True})
+                res["forced"] = True
+                status = str(res.get("status") or "ok")
+                if status == "cooldown":
+                    return {"status": "cooldown",
+                            "cooldown_remaining_sec":
+                                int(res.get("cooldown_remaining_sec") or 0),
+                            "message": res.get("message") or "冷却中", "forced": True}
+                return {"status": status, "result": res, "forced": True}
+            if platform in ("huawei", "icloud"):
+                # 重走 web_login：登录链自然重新触发挑战+发码。
+                # 冷却中时以线程本地标记放行 guard（用户已确认强制语义）；
+                # 未冷却则与普通登录无异（发码照常记录）。
+                from providers import sms_guard
+                from providers.sms_guard import forced_resend_marker
+                remaining = sms_guard.cooldown_remaining(platform, rt.account_dir)
+                with forced_resend_marker():
+                    res = rt.web_login()
+                out = {"status": "ok" if status_ok(res) else str(res.get("status") or ""),
+                       "forced": True, "result": res}
+                if remaining > 0:
+                    out["bypassed_cooldown_sec"] = remaining
+                status = str(res.get("status") or "")
+                if status == "2fa_required":
+                    out["message"] = res.get("message") or "验证码已重新发送"
+                elif status == "captcha_required":
+                    out["message"] = res.get("message") or "需要图片验证码"
+                return out
+            return {"status": "error",
+                    "message": f"平台 {platform} 暂不支持强制重发验证码"}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("forced_resend failed platform=%s account=%s: %s",
+                           platform, account_id, exc)
+            return {"status": "error", "message": str(exc)[:160], "forced": True}
+
+    def gallery_status(self, account_id: str) -> dict[str, Any]:
+        """T58.5 图库授权态徽章数据。"""
+        return self._require_runtime(account_id).gallery_status()
 
     def import_curl(self, account_id: str, curl_text: str) -> dict[str, Any]:
         return self._require_runtime(account_id).import_curl(curl_text)
@@ -540,6 +1036,10 @@ class SchedulerManager:
 
     def get_settings(self) -> dict[str, Any]:
         return dict(self._load_cfg()["settings"])
+
+    def dev_mode(self) -> dict[str, Any]:
+        """T61.2：暴露本地 dev 模式开关给前端（仅 ALBUM_SYNC_DEV=1 时为 True）。"""
+        return {"dev_mode": is_dev_mode()}
 
     def save_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:

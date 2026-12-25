@@ -1,0 +1,104 @@
+diff --git a/src/hwcloudpd/cas_auth.py b/src/hwcloudpd/cas_auth.py
+index 9f56eaf..d5ac8f2 100644
+--- a/src/hwcloudpd/cas_auth.py
++++ b/src/hwcloudpd/cas_auth.py
+@@ -190,6 +190,7 @@ class HuaweiCasAuthenticator:
+         two_fa_code: str | None = None,
+         login_timeout_sec: int = 30,
+         opener: urllib.request.OpenerDirector | None = None,
++        hwmeta: str = "",
+     ) -> None:
+         self.auth_manager = auth_manager
+         self.username = (username or "").strip() or None
+@@ -201,6 +202,8 @@ class HuaweiCasAuthenticator:
+         self.two_fa_code = (two_fa_code or "").strip() or None
+         self.login_timeout_sec = max(10, int(login_timeout_sec))
+         self.user_agent = AuthSession.user_agent
++        # T66.6：设备指纹（空=老行为；由 strategy 层从 DeviceFingerprintCache 注入）
++        self.hwmeta = str(hwmeta or "")
+ 
+         self._cookie_jar = LWPCookieJar(str(self.cookie_jar_path))
+         self._load_cookie_jar()
+@@ -546,6 +549,32 @@ class HuaweiCasAuthenticator:
+         atype = selected["accountType"]
+         cleaned_acct = (user_account or "").strip()
+ 
++        # T64.3：防风控统一冷却——发码 API 调用前检查（R-008 方案 A）。
++        # 命中冷却时跳过发码并提示剩余秒数（已有验证码仍可直接提交）。
++        if atype in (1, 2, 5, 6) and selected["sent"] != 1:
++            guard_channel = "sms" if atype in (2, 6) else "email"
++            try:
++                from providers import sms_guard
++                guard_res = sms_guard.check_sms_guard(
++                    "huawei", self.auth_manager.config_dir,
++                    channel=guard_channel,
++                )
++            except Exception:  # noqa: BLE001 - guard 故障不阻断登录主流程
++                guard_res = {"allowed": True}
++            if not guard_res.get("allowed"):
++                remaining = int(guard_res.get("cooldown_remaining_sec") or 0)
++                logger.info(
++                    "huawei 2fa code guard cooldown (channel=%s remaining=%ss)",
++                    guard_channel, remaining,
++                )
++                if output_fn is not None:
++                    output_fn(
++                        f"验证码发送冷却中（距上次发送不足 5 分钟，剩 {remaining} 秒），"
++                        f"已跳过本次发送；可直接提交此前收到的验证码，"
++                        f"或稍后重试。"
++                    )
++                return selected
++
+         if atype in (1, 2, 5, 6) and selected["sent"] != 1:
+             common_req: dict[str, Any] = {
+                 "siteID": str(site_id),
+@@ -569,6 +598,7 @@ class HuaweiCasAuthenticator:
+                     },
+                     state,
+                 )
++                self._record_code_sent("sms")
+                 if interactive:
+                     output_fn(f"已向 {selected['name']} 发送短信验证码。")
+             else:
+@@ -583,6 +613,7 @@ class HuaweiCasAuthenticator:
+                     },
+                     state,
+                 )
++                self._record_code_sent("email")
+                 if interactive:
+                     output_fn(f"已向 {selected['name']} 发送邮箱验证码。")
+         elif interactive:
+@@ -590,6 +621,15 @@ class HuaweiCasAuthenticator:
+ 
+         return selected
+ 
++    def _record_code_sent(self, channel: str) -> None:
++        """T64.3：真实发码成功后写统一 guard 记录（时间戳+channel，无敏感值）。"""
++        try:
++            from providers import sms_guard
++            sms_guard.record_sms_sent(
++                "huawei", self.auth_manager.config_dir, channel=channel)
++        except Exception as exc:  # noqa: BLE001 - 记录失败不阻断登录
++            logger.warning("huawei 2fa code guard record failed: %s", exc)
++
+     def _run_2fa_verification_loop(
+         self,
+         ajax_base: str,
+@@ -659,7 +699,7 @@ class HuaweiCasAuthenticator:
+                 "twoStepVerifyCode": code,
+                 "verifyAccountType": str(atype),
+                 "verifyUserAccount": selected["name"],
+-                "hwmeta": "",
++                "hwmeta": self.hwmeta,
+             }
+             if local_info.get("userAccount"):
+                 verify_payload["userAccount"] = str(local_info["userAccount"])
+@@ -1469,7 +1509,7 @@ class HuaweiCasAuthenticator:
+                 "lang": str(local_info.get("lang") or iframe_params["lang"]),
+                 "quickAuth": str(local_info.get("quickAuth") or ""),
+                 "isThirdBind": str(local_info.get("isThirdBind") or "0"),
+-                "hwmeta": "",
++                "hwmeta": self.hwmeta,
+                 "lowLogin": low_login,
+                 "userAccount": norm_user,
+                 "password": self.password,

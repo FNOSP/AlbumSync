@@ -10,9 +10,22 @@ log_msg "Starting upgrade for ${TRIM_APPNAME:-AlbumSync} ${TRIM_APPVER:-0.1.0}"
 log_msg "App directory: ${TRIM_APPDEST}"
 log_msg "Data directory: ${TRIM_PKGVAR}"
 
+# T68.4：清理运行时依赖组件（lib/ pip 组件 + chromium/ 浏览器二进制）。
+# 升级后应用代码与组件版本强绑定（playwright wheel ↔ chromium build ↔ 代码），
+# 保留旧组件会导致新版加载陈旧/不兼容依赖；清理后首次登录自动重装
+# （测速选源 + pip --target 应用隔离，全新组件 + 新版本指纹）。
+# 用户数据（config.json、auth.json、state.db、logs/、photos/）不受影响。
+for comp in lib chromium; do
+  target="${TRIM_PKGVAR}/${comp}"
+  if [ -n "${TRIM_PKGVAR}" ] && [ -d "${target}" ]; then
+    log_msg "upgrade: removing runtime component ${target} for version-consistent reinstall"
+    rm -rf "${target}"
+  fi
+done
+
 # 升级不触碰 TRIM_PKGVAR 中的用户数据（config.json、auth.json、
 # cas_cookies.lwp、state.db、logs/、photos/），仅确保目录结构完整。
-# 应用为纯 Python 标准库实现，无第三方依赖，不需要 venv / pip。
+# 应用核心为纯 Python 标准库实现；登录组件为运行时按需安装（见上）。
 mkdir -p "${TRIM_PKGVAR}"
 mkdir -p "${TRIM_PKGVAR}/logs"
 mkdir -p "${TRIM_PKGVAR}/photos"

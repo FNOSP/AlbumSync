@@ -190,7 +190,6 @@ class SyncConfig:
     cron: str | None = None
     watch_interval: int | None = None
     keepalive_interval: int = 60
-    run_on_startup: bool = True
     full_scan_interval_hours: float | None = 168.0
     webhook_url: str | None = None
     telegram_chat_id: str | None = None

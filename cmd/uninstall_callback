@@ -7,15 +7,34 @@ log_msg() {
 }
 
 ### This script is called after the user uninstalls the application.
-### 默认保留用户数据（凭据 auth.json、数据库 state.db、日志），
+### 默认保留用户数据（凭据 auth.json、数据库 state.db、日志、照片），
 ### 用户在卸载向导中选择「删除数据」时才清理 TRIM_PKGVAR。
 ### 注意：照片文件（PKGVAR/photos 及用户自定义的共享目录目标路径）
 ### 属于用户数据，无论哪种模式都不做删除——共享目录里的照片由用户自行管理。
+###
+### T67.4：运行时依赖组件（lib/ pip 组件 + chromium/ 浏览器二进制）在
+### **两种卸载模式下都删除**——依赖与运行时版本强绑定（playwright wheel ↔
+### chromium build ↔ 应用代码），保留旧组件会导致重装后新版本加载到陈旧/
+### 不兼容组件（用户定案 2026-12-25：即使保留数据，也删除依赖项）。
+### 重装后首次登录自动重下（测速选源 + pip --target），用户无感。
 
 log_msg "Uninstall callback triggered for ${TRIM_APPNAME:-AlbumSync}"
 
+### 清理运行时依赖组件（两种模式都执行；目录不存在则静默跳过）
+remove_runtime_components() {
+  for comp in lib chromium; do
+    target="${TRIM_PKGVAR}/${comp}"
+    if [ -n "${TRIM_PKGVAR}" ] && [ -d "${target}" ]; then
+      log_msg "Removing runtime component: ${target}"
+      rm -rf "${target}"
+    fi
+  done
+}
+
 if [ "${wizard_data_action:-}" != "delete" ]; then
-  log_msg "Data keep mode selected, skipping cleanup (credentials & logs preserved)."
+  log_msg "Data keep mode selected (credentials, photos, logs & state preserved)."
+  remove_runtime_components
+  log_msg "Data keep cleanup done: runtime deps (lib/chromium) removed; user data preserved."
   exit 0
 fi
 

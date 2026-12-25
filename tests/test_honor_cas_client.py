@@ -375,15 +375,17 @@ _CALLBACK = "https://hnoauth-login-drcn.cloud.hihonor.com/oauth2/v3/login?code=T
 
 
 class _LoginAjaxHandler(BaseHTTPRequestHandler):
-    """登录 mock：POST /CAS/IDM_W/ajaxHandler/{chkRisk,jsRemoteLogin} 按 mode 返回。
+    """登录 mock：POST /CAS/IDM_W/ajaxHandler/{chkPreprocessV2,chkRisk,remoteLogin} 按 mode 返回。
 
     mode:
-      success   → chkRisk 成功 + jsRemoteLogin isSuccess=1 + callbackURL
-      cred_err  → jsRemoteLogin errorCode=10002083（凭据错）
-      captcha   → jsRemoteLogin errorCode=10000004（验证码错，可重试）
-      geetest   → jsRemoteLogin errorCode=70002086（极验路由，终态）
-      other     → jsRemoteLogin errorCode=99999999（未分类风控）
+      success   → 预检/chkRisk 成功 + remoteLogin isSuccess=1 + callbackURL
+      cred_err  → remoteLogin errorCode=10002083（凭据错）
+      captcha   → remoteLogin errorCode=10000004（旧语义：验证码错可重试）
+      geetest   → remoteLogin errorCode=70002086（极验路由，终态）
+      ratelimit → remoteLogin errorCode=70002057（账号限流，T66.4）
+      other     → remoteLogin errorCode=99999999（未分类风控）
       chk_fail  → chkRisk 抛 500（容错语义：登录仍应继续提交）
+      pre_fail  → chkPreprocessV2 404（容错：预检失败不阻断）
     """
 
     mode = "success"
@@ -393,6 +395,15 @@ class _LoginAjaxHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length).decode("utf-8", "replace") if length else ""
         params = dict(urllib.parse.parse_qsl(body, keep_blank_values=True))
+        if path.endswith("/chkPreprocessV2"):
+            self.server.last_pre_form = params
+            if self.mode == "pre_fail":
+                self._send(404, b"not found", "text/plain")
+                return
+            resp = {"captchaTransNo": "tn-0001", "captchaType": -1,
+                    "isSuccess": 1}
+            self._send(200, json.dumps(resp).encode(), "application/json")
+            return
         if path.endswith("/chkRisk"):
             if self.mode == "chk_fail":
                 self._send(500, b"server error", "text/plain")
@@ -401,20 +412,24 @@ class _LoginAjaxHandler(BaseHTTPRequestHandler):
                     "extInfo": "ABCD:EF01"}
             self._send(200, json.dumps(resp).encode(), "application/json")
             return
-        if path.endswith("/jsRemoteLogin"):
+        if path.endswith("/remoteLogin"):
             # 记录收到的表单（供字段完整性断言）
             self.server.last_login_form = params
-            if self.mode in ("success", "chk_fail"):
+            if self.mode in ("success", "chk_fail", "pre_fail"):
                 resp = {"isSuccess": 1, "callbackURL": _CALLBACK}
             elif self.mode == "cred_err":
                 resp = {"isSuccess": 0, "errorCode": "10002083",
                         "errorDesc": "wrong password"}
             elif self.mode == "captcha":
+                # T66.4 语义修正：10000004 = 极验/指纹失效（不再当验证码可重试）
                 resp = {"isSuccess": 0, "errorCode": "10000004",
                         "errorDesc": "Illegal Operation"}
             elif self.mode == "geetest":
                 resp = {"isSuccess": 0, "errorCode": "70002086",
                         "errorDesc": "geetest required"}
+            elif self.mode == "ratelimit":
+                resp = {"isSuccess": 0, "errorCode": "70002057",
+                        "errorDesc": "Warning: try login too many times"}
             else:
                 resp = {"isSuccess": 0, "errorCode": "99999999",
                         "errorDesc": "mystery risk"}
@@ -463,15 +478,59 @@ class TestSubmitLogin(unittest.TestCase):
         self._patch_ajax(base)
         cb = hc.submit_login(self._session(), "13800000000", "SECRET-PW", "8821")
         self.assertEqual(cb, _CALLBACK)
-        # 表单字段完整性（spike 实测清单）
+        # 表单字段完整性（T66.4 实测字段集）
         form = srv.last_login_form
-        for key in ("pageToken", "pageTokenKey", "userAccount", "password",
-                    "randomCode", "service", "loginUrl", "clientID",
-                    "loginChannel", "reqClientType", "lowLogin", "sL",
-                    "quickAuth", "isThirdBind", "hwmeta", "countryCode", "lang"):
+        for key in ("loginUrl", "service", "userAccount", "password",
+                    "captchaTransNo", "loginChannel", "reqClientType",
+                    "isThirdBind", "hwmeta", "sL", "lang", "languageCode"):
             self.assertIn(key, form, f"登录表单缺字段 {key}")
-        self.assertEqual(form["randomCode"], "8821")
         self.assertEqual(form["userAccount"], "13800000000")
+        # V2 预检 transNo 透传
+        self.assertEqual(form["captchaTransNo"], "tn-0001")
+        self.assertEqual(form["hwmeta"], "")  # 未传指纹 = 空串（老形态兼容）
+
+    def test_hwmeta_injection_passed_through(self):
+        """T66.4：hwmeta 形参透传到 remoteLogin 表单。"""
+        srv, base = self._start_server("success")
+        self._patch_ajax(base)
+        hc.submit_login(self._session(), "13800000000", "SECRET-PW", "8821",
+                        hwmeta="HW_META_TOKEN_X")
+        self.assertEqual(srv.last_login_form["hwmeta"], "HW_META_TOKEN_X")
+
+    def test_preprocess_failure_tolerated(self):
+        """chkPreprocessV2 404 → 容错继续（captchaTransNo 空）。"""
+        srv, base = self._start_server("pre_fail")
+        self._patch_ajax(base)
+        cb = hc.submit_login(self._session(), "13800000000", "SECRET-PW", "8821")
+        self.assertEqual(cb, _CALLBACK)
+        self.assertEqual(srv.last_login_form.get("captchaTransNo"), "")
+
+    def test_nested_error_code_extracted(self):
+        """T66.8a：remoteLogin 真实错误码嵌在 errorDesc JSON 内（顶层 10000400）。"""
+        import json as _j
+        from unittest.mock import patch as _p
+        with _p.object(hc, "_post_cas_ajax", side_effect=[
+            {},  # chkRisk
+            {"isSuccess": 0, "errorCode": "10000400",
+             "errorDesc": _j.dumps({"errorCode": "70002003", "errorDesc": "x"})},
+        ]), _p.object(hc.HonorCasSession, "post_form",
+                      return_value=(200, "", _j.dumps(
+                          {"isSuccess": 1, "captchaTransNo": "tn"}))):
+            with self.assertRaises(InvalidCredentialsError):
+                hc.submit_login(self._session(), "13800000000", "pw", "8821",
+                                hwmeta="HWMETA")
+
+    def test_page_token_header_defaults_to_session(self):
+        """T66.8a：_post_cas_ajax 的 Page-Token 缺省取 sess.page_token。"""
+        captured = {}
+        sess = self._session()
+        orig_post = sess.post_form
+        def spy(url, form, headers=None, **kw):
+            captured.update(headers or {})
+            return 200, "", "{}"
+        sess.post_form = spy
+        hc._post_cas_ajax(sess, "remoteLogin", {"userAccount": "x"})
+        self.assertEqual(captured.get("Page-Token"), PAGE_TOKEN)
 
     def test_credentials_error_raises(self):
         _srv, base = self._start_server("cred_err")
@@ -480,14 +539,20 @@ class TestSubmitLogin(unittest.TestCase):
             hc.submit_login(self._session(), "13800000000", "SECRET-PW", "8821")
         self.assertIn("10002083", str(ctx.exception))
 
-    def test_captcha_error_is_retryable(self):
+    def test_rate_limited_raises_backoff_hint(self):
+        """T66.4：70002057 → LoginRateLimitedError（退避提示）。"""
+        _srv, base = self._start_server("ratelimit")
+        self._patch_ajax(base)
+        with self.assertRaises(hc.LoginRateLimitedError) as ctx:
+            hc.submit_login(self._session(), "13800000000", "SECRET-PW", "8821")
+        self.assertIn("30 分钟", str(ctx.exception))
+
+    def test_10000004_is_geetest_semantics(self):
+        """T66.4 语义修正：10000004 = 极验（指纹缺失/失效），非验证码可重试。"""
         _srv, base = self._start_server("captcha")
         self._patch_ajax(base)
-        with self.assertRaises(CaptchaRetryError) as ctx:
+        with self.assertRaises(GeeTestRequiredError):
             hc.submit_login(self._session(), "13800000000", "SECRET-PW", "0000")
-        self.assertEqual(ctx.exception.error_code, "10000004")
-        # 可重试语义：异常类型链上含 HonorCaptchaError 但非 GeeTest
-        self.assertNotIsInstance(ctx.exception, GeeTestRequiredError)
 
     def test_geetest_routes_to_terminal_guide(self):
         _srv, base = self._start_server("geetest")
@@ -506,10 +571,10 @@ class TestSubmitLogin(unittest.TestCase):
     def test_chkrisk_failure_is_tolerated(self):
         srv, base = self._start_server("chk_fail")
         self._patch_ajax(base)
-        # chkRisk 500，但 jsRemoteLogin 仍应被提交（mode=chk_fail 的 jsRemoteLogin 走 success）
+        # chkRisk 500，但 remoteLogin 仍应被提交（mode=chk_fail 走 success）
         cb = hc.submit_login(self._session(), "13800000000", "SECRET-PW", "8821")
         self.assertEqual(cb, _CALLBACK)
-        self.assertIn("randomCode", srv.last_login_form)
+        self.assertIn("userAccount", srv.last_login_form)
 
     def test_password_never_logged(self):
         _srv, base = self._start_server("cred_err")

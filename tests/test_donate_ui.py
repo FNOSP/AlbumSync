@@ -19,14 +19,18 @@ class TestDonateButton(unittest.TestCase):
         self.src = INDEX.read_text(encoding="utf-8")
 
     def test_button_named_dont_click(self):
-        # 按钮名字必须叫「不要点」（用户指定文案）
+        # 按钮名字必须叫「别点」（用户指定文案，2026-12-18 由「不要点」改名）
         self.assertIn('id="btn-donate"', self.src)
-        self.assertRegex(self.src, r'>不要点</button>')
+        self.assertRegex(self.src, r'>别点</button>')
 
     def test_button_in_header(self):
-        # 按钮在 header 右侧按钮区（auth-badge 同排）
-        self.assertRegex(self.src, r'<span id="auth-badge"[^>]*>.*?</span>\s*'
-                                   r'<button[^>]*id="btn-donate"', re.S)
+        # 按钮在 header .hdr-actions 内（DOM 末位=视觉最右；.hdr-status 在其前）
+        i_status = self.src.find('class="hdr-status"')
+        i_actions = self.src.find('class="hdr-actions"')
+        i_btn = self.src.find('id="btn-donate"')
+        self.assertGreater(i_status, -1)
+        self.assertGreater(i_actions, i_status, ".hdr-actions 应位于 .hdr-status 之后（DOM 末位）")
+        self.assertGreater(i_btn, i_actions, "btn-donate 应位于 .hdr-actions 内部")
 
     def test_donate_modal_function(self):
         self.assertIn("function openDonateModal()", self.src)

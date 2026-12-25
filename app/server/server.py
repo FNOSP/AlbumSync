@@ -241,6 +241,11 @@ class RequestHandler(GatewayMixin, BaseHTTPRequestHandler):
                 self.handle_debug_headers()
             elif path == "/api/status":
                 self.api_get(self.manager.status_snapshot)
+            elif path == "/api/dev-mode":
+                self.api_get(self.manager.dev_mode)
+            elif path == "/api/browser/status":
+                # T66.7：浏览器登录组件状态（chromium/指纹缓存/队列）
+                self.api_get(self.manager.browser_component_status)
             elif path == "/api/settings":
                 self.api_get(self.manager.get_settings, wrap_key="settings")
             elif path == "/api/backup/config":
@@ -296,6 +301,9 @@ class RequestHandler(GatewayMixin, BaseHTTPRequestHandler):
                 self.api_post(mg.import_backup, body)
             elif path == "/api/photos_dirs/custom":
                 self.api_post(mg.add_custom_photos_dir, str(body.get("path") or ""))
+            elif path == "/api/browser/install":
+                # T66.7：触发 Chromium 下载（幂等：已就绪/进行中直接返回状态）
+                self.api_post(mg.browser_install)
             elif path.startswith("/api/accounts/"):
                 self.handle_account_post(path, body)
             else:
@@ -361,6 +369,8 @@ class RequestHandler(GatewayMixin, BaseHTTPRequestHandler):
             self.api_get(lambda: mg.account_status(acct), wrap_key="status")
         elif action == "auth/status":
             self.api_get(lambda: mg.account_auth_status(acct), wrap_key="auth")
+        elif action == "auth/gallery/status":
+            self.api_get(lambda: mg.gallery_status(acct), wrap_key="gallery")
         elif action == "auth/qr/poll":
             # 长轮询：lp 挂起最长 ~65s；前端 fetch 需 ≥70s 超时
             self.api_get(lambda: mg.qr_login_status(acct), wrap_key="qr")
@@ -373,6 +383,9 @@ class RequestHandler(GatewayMixin, BaseHTTPRequestHandler):
             self.send_json_response(200, {"success": True, "lines": mg.tail_logs(acct, lines)})
         elif action == "sync/dry-run":
             self.send_json_response(200, {"success": True, "dry_run": mg.dry_run_status(acct)})
+        elif action == "duplicates":
+            # T70.1：同键重复账号组（关联卡渲染用）
+            self.api_get(lambda: mg.duplicate_group(acct), wrap_key="duplicates")
         else:
             self.send_error_json(404, "Not Found")
 
@@ -397,6 +410,13 @@ class RequestHandler(GatewayMixin, BaseHTTPRequestHandler):
             self.api_post(mg.submit_2fa, acct, str(body.get("code") or ""))
         elif action == "auth/captcha/refresh":
             self.api_post(mg.refresh_captcha, acct)
+        elif action == "auth/gallery/sms":
+            self.api_post(mg.gallery_sms_submit, acct, str(body.get("code") or ""))
+        elif action == "auth/gallery/resend":
+            self.api_post(mg.gallery_sms_resend, acct)
+        elif action == "auth/sms/force-resend":
+            # T64.5：强制触发验证码（前端已确认风控风险；后端日志留痕）
+            self.api_post(mg.force_sms_resend, acct)
         elif action == "auth/import-curl":
             self.api_post(mg.import_curl, acct, str(body.get("curl") or ""))
         elif action == "auth/import-longterm":

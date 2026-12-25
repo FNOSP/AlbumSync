@@ -41,10 +41,13 @@ from hwcloudpd.models import (
 OAUTH_BASE_DRCN = "https://hnoauth-login-drcn.cloud.hihonor.com"
 CAS_BASE = "https://hnid-drcn.cloud.hihonor.com"
 PORTAL_BASE = "https://cloud.honor.com"
+# 原图下载域（增补九定案：cloud.honor.com 子域；hihonor 域为笔误已修正）
+FILEPROXY_BASE = "https://fileproxy-drcn.cloud.honor.com"
 
 OAUTH_AUTHORIZE_URL = OAUTH_BASE_DRCN + "/oauth2/v3/authorize"
 CAS_REMOTE_LOGIN_URL = CAS_BASE + ":443/CAS/remoteLogin"
 CAS_LOGIN_AUTH_URL = CAS_BASE + "/CAS/portal/loginAuth.html"
+CAS_LOGIN_URL = CAS_BASE + "/CAS/portal/login.html"  # T66.4 remoteLogin 表单 loginUrl 字段（实测值）
 CAPTCHA_IMAGE_URL = CAS_BASE + "/CAS/authCodeImage"
 CAS_AJAX_BASE = CAS_BASE + "/CAS/IDM_W/ajaxHandler/"
 CAS_COMMON_AJAX_BASE = CAS_BASE + "/CAS/ajaxHandler"
@@ -458,20 +461,29 @@ class CaptchaRetryError(HonorCaptchaError):
 
 
 class GeeTestRequiredError(HonorCaptchaError):
-    """会话被路由到极验滑块/点选（终态）：按合规边界不自实现，引导 cURL 导入。"""
+    """会话被路由到极验滑块/点选（终态）：按合规边界不自实现，引导 cURL 导入。
+
+    T66.4 语义扩展：合法 hwmeta 下 10000004 消失——本错误现在表示
+    「指纹缺失/失效」，上层应先触发指纹重采重试一次，再落 cURL 引导。
+    """
 
     def __init__(self, message: str = "") -> None:
         super().__init__(
             message
-            or "荣耀侧本次登录触发极验滑块/点选验证，应用内不支持自动完成；"
+            or "荣耀侧本次登录触发极验/指纹校验未通过；若反复出现，"
             "请在浏览器完成一次登录后，通过「认证与安全」导入 cURL 登录态"
         )
 
 
+class LoginRateLimitedError(HonorCasError):
+    """账号级登录限流（70002057 try login too many times）：退避后重试。"""
+
+
 # 错误码分类（实测 + bundle 语义映射；CAS 错误码空间 1000xxxx/7000xxxx）
 _CRED_ERROR_CODES = {"10002083", "10000001", "70002101", "70002102", "70002103"}
-_CAPTCHA_RETRY_CODES = {"10006003", "10000004", "10000000", "70002029", "10001036"}
+_CAPTCHA_RETRY_CODES = {"10006003", "10000000", "70002029", "10001036"}
 _GEETEST_CODES = {"70002086", "70002087"}  # 极验路由/预处理失败（保守集合）
+_RATE_LIMIT_CODES = {"70002057"}           # 账号级限流（T66.4 实证）
 
 
 def submit_login(
@@ -479,19 +491,51 @@ def submit_login(
     account: str,
     password: str,
     random_code: str,
+    *,
+    hwmeta: str = "",
 ) -> str:
-    """提交账密 + 图形验证码登录（jsRemoteLogin）。
+    """提交账密登录（T66.4：remoteLogin 新链 + hwmeta 设备指纹）。
 
-    流程：先 chkRisk（容错——失败仅记录，不阻断提交），再 POST jsRemoteLogin。
-    成功返回 callbackURL（OAuth code 回调入口，T57.4 消费）。
+    流程：chkPreprocessV2 预检（拿 captchaTransNo）→ chkRisk（容错）→
+    POST remoteLogin（新端点，字段对齐 2026-12-22 实测抓包）→ callbackURL。
+
+    hwmeta 由 strategy 层从 DeviceFingerprintCache 注入（本模块不感知缓存）；
+    空串 = 无指纹（老形态，会被路由极验 → 上层 fallback）。
 
     Raises:
-        InvalidCredentialsError: 账号/密码被拒（终止）。
-        CaptchaRetryError: 验证码错误（可重试，UI 应重取图片）。
-        GeeTestRequiredError: 会话被路由到极验（终态，引导 cURL 导入）。
-        HonorCasError: 网络/HTTP 层失败或其他风控。
+        InvalidCredentialsError: 账号/密码被拒（70002003）。
+        GeeTestRequiredError: 会话被路由到极验（10000004——指纹缺失/失效）。
+        LoginRateLimitedError: 账号级限流（70002057，退避后重试）。
+        CaptchaRetryError: 验证码错误（可重试）。
+        HonorCasError: 网络/HTTP 层失败或其他错误。
     """
-    # 1. chkRisk（容错：siteID/extInfo 提取失败不阻断——实测登录不依赖其返回值）
+    # 1. chkPreprocessV2 预检（拿 captchaTransNo；T66.4 实证新端点）
+    # 早间 SPIKE 实证：chkPreprocessV2 在 /CAS/ajaxHandler/（无 IDM_W），
+    # 而 remoteLogin 在 /CAS/IDM_W/ajaxHandler/。用错前缀 → 10000002 →
+    # captchaTransNo 空 → remoteLogin 10000004（假极验）。
+    trans_no = ""
+    try:
+        pre_url = CAS_AJAX_BASE.replace("/IDM_W/", "/") + "chkPreprocessV2"
+        status, _final, body = sess.post_form(
+            pre_url + f"?reflushCode={time.time():.6f}",
+            {
+                "reqClientType": "cas", "operation": "1", "operType": "1",
+                "languageCode": "zh-cn",
+            },
+            headers={
+                "Referer": CAS_LOGIN_AUTH_URL,
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "application/json, text/plain, */*",
+                "Origin": CAS_BASE,
+                "page-token": sess.page_token,
+            },
+        )
+        pre = json.loads(body)
+        trans_no = str(pre.get("captchaTransNo") or "")
+    except (HonorCasError, json.JSONDecodeError, ValueError):
+        pass  # 容错：预检失败不阻断（老服务端兼容）
+
+    # 2. chkRisk（容错：siteID/extInfo 提取失败不阻断——实测登录不依赖其返回值）
     try:
         _post_cas_ajax(sess, "chkRisk", {
             "userAccount": _normalize_account(account),
@@ -506,29 +550,42 @@ def submit_login(
     except HonorCasError:
         pass  # 容错：继续提交
 
-    # 2. jsRemoteLogin 完整表单（字段集 = spike 实测清单）
+    # 3. remoteLogin 完整表单（T66.4：IDM_W 新端点 + 实测字段集）
     form: dict[str, Any] = {
-        "pageToken": sess.page_token,
-        "pageTokenKey": sess.page_token_key,
+        "loginUrl": CAS_LOGIN_URL,
+        "service": sess.service,
+        "loginChannel": PORTAL_LOGIN_CHANNEL,
+        "reqClientType": PORTAL_REQ_CLIENT_TYPE,
+        "lang": "zh-cn",
+        "isThirdBind": "0",
+        "hwmeta": str(hwmeta or ""),
         "userAccount": _normalize_account(account),
         "password": password,
-        "reqClientType": PORTAL_REQ_CLIENT_TYPE,
-        "loginChannel": PORTAL_LOGIN_CHANNEL,
-        "service": sess.service,
-        "loginUrl": sess.login_url,
-        "lang": "zh-cn",
-        "quickAuth": "true",
-        "isThirdBind": "0",
-        "hwmeta": "",
-        "lowLogin": "true",
         "sL": "0",
-        "clientID": PORTAL_CLIENT_ID,
-        "countryCode": "cn",
-        "randomCode": random_code,
+        "captchaTransNo": trans_no,
+        "languageCode": "zh-cn",
     }
-    resp = _post_cas_ajax(sess, "jsRemoteLogin", form)
+    resp = _post_cas_ajax(sess, "remoteLogin", form)
     code = str(resp.get("errorCode") or "0")
     desc = str(resp.get("errorDesc") or "")
+    # T66.8a：remoteLogin 真实错误码可能嵌在 errorDesc 的 JSON 字符串里
+    # （顶层 errorCode=10000400 通用失败，内层 70002003 密码错 / 70002057 限流）。
+    # 先解嵌套取真实码，避免误判为极验/未知。
+    nested_code = ""
+    try:
+        inner = json.loads(desc)
+        if isinstance(inner, dict):
+            nested_code = str(inner.get("errorCode") or "")
+    except (json.JSONDecodeError, ValueError):
+        pass
+    ext_code = ""
+    try:
+        ext = json.loads(str(resp.get("extErrorDesc") or ""))
+        if isinstance(ext, dict):
+            ext_code = str(ext.get("errorCode") or "")
+    except (json.JSONDecodeError, ValueError):
+        pass
+    effective_code = nested_code or ext_code or code
 
     if str(resp.get("isSuccess")) == "1":
         callback = str(resp.get("callbackURL") or "")
@@ -536,19 +593,24 @@ def submit_login(
             raise HonorCasError("登录成功但未返回 callbackURL（协议异常）")
         return callback
 
-    if code in _CRED_ERROR_CODES:
+    if effective_code in _CRED_ERROR_CODES or effective_code == "70002003":
         raise InvalidCredentialsError(
-            f"荣耀账号或密码被拒绝 (errorCode={code}): {desc}"
+            f"荣耀账号或密码被拒绝 (errorCode={effective_code}): {desc}"
         )
-    if code in _GEETEST_CODES or "geetest" in desc.lower():
+    if effective_code == "70002057":
+        raise LoginRateLimitedError(
+            f"登录尝试过于频繁（账号级限流，请 30 分钟后重试）: {desc}"
+        )
+    if effective_code in _GEETEST_CODES or effective_code == "10000004" or "geetest" in desc.lower():
+        # 极验路由 = 指纹缺失/失效（T66.4 实证：合法 hwmeta 下 10000004 消失）
         raise GeeTestRequiredError()
-    if code in _CAPTCHA_RETRY_CODES or "siteID" in desc or "Illegal" in desc:
+    if effective_code in _CAPTCHA_RETRY_CODES or "siteID" in desc:
         # 实测：错误验证码/会话令牌未通过均落此区间，语义=可重试
         raise CaptchaRetryError(
-            f"验证码未通过，请刷新图片后重试 (errorCode={code})", error_code=code
+            f"验证码未通过，请刷新图片后重试 (errorCode={effective_code})", error_code=effective_code
         )
     raise HonorCasError(
-        f"登录失败 (errorCode={code}): {desc}"
+        f"登录失败 (errorCode={effective_code}): {desc}"
     )
 
 
@@ -575,7 +637,9 @@ def _post_cas_ajax(
             "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json, text/plain, */*",
             "Origin": CAS_BASE,
-            "Page-Token": str(form.get("pageToken") or ""),
+            # T66.8a：Page-Token 缺省取会话令牌（原实现仅读 form["pageToken"]，
+            # remoteLogin 表单无该字段 → 头为空 → 10000004 假极验）。
+            "Page-Token": str(form.get("pageToken") or sess.page_token or ""),
         },
     )
     try:

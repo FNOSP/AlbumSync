@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -133,15 +134,25 @@ class _StrategyHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
+        if path.endswith("/chkPreprocessV2"):
+            self._send(200, json.dumps(
+                {"captchaTransNo": "tn-strategy", "captchaType": -1,
+                 "isSuccess": 1}).encode(), "application/json")
+            return
         if path.endswith("/chkRisk"):
             self._send(200, json.dumps({"isSuccess": 1, "siteID": 1, "isNeedImageCode": 1}).encode(), "application/json")
             return
-        if path.endswith("/jsRemoteLogin"):
+        if path.endswith("/remoteLogin"):
+            self.server.last_login_form = dict(
+                urllib.parse.parse_qsl(
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", "replace"),
+                    keep_blank_values=True))
             if self.mode == "success":
                 callback = f"http://{TEST_HOST}:{self.server.server_port}{_CALLBACK_PATH}"
                 resp = {"isSuccess": 1, "callbackURL": callback}
             elif self.mode == "captcha_err":
-                resp = {"isSuccess": 0, "errorCode": "10000004", "errorDesc": "Illegal Operation"}
+                # T66.4：验证码错误语义由 70002029 承担（10000004 已改判极验/指纹失效）
+                resp = {"isSuccess": 0, "errorCode": "70002029", "errorDesc": "randomCode invalid"}
             elif self.mode == "geetest":
                 resp = {"isSuccess": 0, "errorCode": "70002086", "errorDesc": "geetest required"}
             else:
@@ -263,6 +274,196 @@ class TestStateMachine(HonorAuthStrategyTestBase):
             strat.web_login()
         with self.assertRaises(GeeTestRequiredError):
             strat.submit_challenge("8821")
+        self.assertFalse(self._pending_path(strat).exists())
+
+    def test_geetest_type1_with_getter_goes_direct_login(self):
+        """T66.9：displayCaptchaType=1 + 有指纹 getter → 直登（不取图不挂起）。
+        无 getter 时 type=1 仍提前抛极验引导（T61.3 老行为）。"""
+        from providers.honor import cas_client as hc
+        strat = self._strategy("success")
+        real_start = hc.start_cas_session
+
+        def _type1_session():
+            sess = real_start()
+            sess.display_captcha_type = "1"
+            return sess
+
+        # 无 getter：type=1 仍提前抛（T61.3 老行为）
+        with patch("providers.honor.start_cas_session",
+                   side_effect=_type1_session):
+            with self.assertRaises(GeeTestRequiredError):
+                strat.web_login()
+        # 有 getter：type=1 走直登（T66.9 新链路）——不抛挑战、不落挂起、不取图
+        class _G:
+            def __call__(self, p):
+                return "HWMETA"
+
+        strat._fingerprint_getter = _G()
+        with patch("providers.honor.start_cas_session",
+                   side_effect=_type1_session), \
+             patch("providers.honor.fetch_captcha_image",
+                   side_effect=AssertionError("直登不得取图")):
+            portal = strat.web_login()
+        self.assertIsInstance(portal, HonorPortalSession)
+        self.assertEqual(portal.csrf_token, CSRF)
+        self.assertFalse(self._pending_path(strat).exists())
+        self.assertTrue(strat.is_valid())
+
+    def test_web_login_direct_login_no_captcha(self):
+        """T66.9 主路径：有 getter → web_login 直登。不取图、不落 pending、
+        不抛 HonorCaptchaChallengeError，门户会话直接落地。"""
+        strat = self._strategy("success")
+
+        class _G:
+            def __call__(self, p):
+                return "HWMETA"
+
+        strat._fingerprint_getter = _G()
+        before = self.server.captcha_count
+        portal = strat.web_login()
+        self.assertIsInstance(portal, HonorPortalSession)
+        self.assertEqual(portal.csrf_token, CSRF)
+        # 全程未取图
+        self.assertEqual(self.server.captcha_count, before)
+        # 无挂起文件（历史残留也被清掉）
+        self.assertFalse(self._pending_path(strat).exists())
+        # 门户会话落地 + is_valid
+        self.assertTrue(strat.is_valid())
+        # hwmeta 已注入 remoteLogin 表单
+        form = getattr(self.server, "last_login_form", {}) or {}
+        self.assertEqual(form.get("hwmeta"), "HWMETA")
+
+    def test_web_login_direct_login_geetest_after_retry(self):
+        """T66.9：直登极验（指纹失效）→ invalidate+重采 → 仍极验 → 引导 cURL。"""
+        strat = self._strategy("geetest")
+        attempts = {"get": 0, "invalidate": 0, "collect": 0}
+
+        class _Getter:
+            def __call__(self, platform):
+                attempts["get"] += 1
+                return "STALE_META"
+
+            def invalidate(self, platform):
+                attempts["invalidate"] += 1
+
+            def collect(self, platform):
+                attempts["collect"] += 1
+                return "FRESH_META"
+
+        strat._fingerprint_getter = _Getter()
+        with self.assertRaises(GeeTestRequiredError):
+            strat.web_login()
+        self.assertEqual(attempts["invalidate"], 1)
+        self.assertEqual(attempts["collect"], 1, "极验后必须重采一次")
+        self.assertFalse(self._pending_path(strat).exists())
+
+    def test_first_login_collects_hwmeta_on_cache_miss(self):
+        """T66.8a→T66.9：首次登录缓存空 → 直登链内主动 collect 后提交。"""
+        strat = self._strategy("success")
+        calls = {"get": 0, "collect": 0}
+
+        class _Getter:
+            def __call__(self, platform):
+                calls["get"] += 1
+                return ""  # 缓存空
+
+            def collect(self, platform):
+                calls["collect"] += 1
+                return "FIRST_COLLECTED_META"
+
+        strat._fingerprint_getter = _Getter()
+        portal = strat.web_login()
+        self.assertIsInstance(portal, HonorPortalSession)
+        self.assertEqual(calls["get"], 1)
+        self.assertEqual(calls["collect"], 1, "首次登录必须主动采集指纹")
+        form = getattr(self.server, "last_login_form", {}) or {}
+        self.assertEqual(form.get("hwmeta"), "FIRST_COLLECTED_META")
+
+    def test_fingerprint_injected_into_login_form(self):
+        """T66.4→T66.9：getter → hwmeta 透传到 remoteLogin 表单（直登路径）。"""
+        strat = self._strategy("success")
+        calls = {"platform": None}
+
+        def getter(platform):
+            calls["platform"] = platform
+            return "FAKE_HW_META_123"
+
+        strat._fingerprint_getter = getter
+        portal = strat.web_login()
+        self.assertIsNotNone(portal)
+        self.assertEqual(calls["platform"], "honor")
+        form = getattr(self.server, "last_login_form", {}) or {}
+        self.assertEqual(form.get("hwmeta"), "FAKE_HW_META_123")
+
+    def test_geetest_with_stale_hwmeta_retries_once_with_fresh(self):
+        """T66.4→T66.9：直登中指纹失效（极验）→ invalidate + 重采 → 重试成功。
+
+        场景：直登首次提交返回极验（getter 首次切 server 至 geetest）→
+        invalidate+重采（切回 success）→ 重试成功。
+        """
+        strat = self._strategy("success")
+
+        attempts = {"n": 0, "invalidate": 0, "collect": 0}
+
+        test_case = self
+
+        class _Getter:
+            def __call__(self, platform):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    # 首次取指纹时把 server 切成 geetest——首次提交将极验
+                    test_case.server.RequestHandlerClass = type(
+                        "Hg", (_StrategyHandler,), {"mode": "geetest"})
+                    return "STALE_META"
+                return None
+
+            def invalidate(self, platform):
+                attempts["invalidate"] += 1
+
+            def collect(self, platform):
+                attempts["collect"] += 1
+                # 重采成功：server 切回 success
+                test_case.server.RequestHandlerClass = type(
+                    "H3", (_StrategyHandler,), {"mode": "success"})
+                return "FRESH_META"
+
+        strat._fingerprint_getter = _Getter()
+        from providers.honor import cas_client as hc_mod
+        orig_submit = hc_mod.submit_login
+        submit_calls = []
+
+        def spy_submit(sess, account, password, code, **kw):
+            submit_calls.append(kw.get("hwmeta"))
+            return orig_submit(sess, account, password, code, **kw)
+
+        import providers.honor as honor_ns
+        honor_ns.submit_login = spy_submit
+        try:
+            portal = strat.web_login()
+        finally:
+            honor_ns.submit_login = orig_submit
+        self.assertIsNotNone(portal, "重采后重试应成功")
+        self.assertEqual(attempts["invalidate"], 1)
+        self.assertEqual(attempts["collect"], 1)
+        self.assertEqual(submit_calls, ["STALE_META", "FRESH_META"])
+
+    def test_web_login_geetest_session_skips_fake_captcha(self):
+        """T61.3：display_captcha_type=1 的会话在取图前即抛引导，不展示假图片码、不落 pending。"""
+        from unittest.mock import patch
+        import providers.honor as honor_mod
+        strat = self._strategy()
+        # 构造一个极验路由的会话（display_captcha_type="1"）
+        fake_sess = hc.HonorCasSession()
+        fake_sess.display_captcha_type = "1"
+        fake_sess.page_token = "fake-pt"
+        # patch 必须落在 providers.honor 模块的本地引用（from-import 后符号已绑定于此）
+        with patch.object(honor_mod, "start_cas_session", return_value=fake_sess), \
+             patch.object(honor_mod, "fetch_captcha_image", side_effect=AssertionError("不应取假图")) as fetch_mock:
+            with self.assertRaises(GeeTestRequiredError) as ctx:
+                strat.web_login()
+        # 引导文案含 cURL/浏览器引导，且不取图、不落挂起
+        self.assertIn("cURL", str(ctx.exception))
+        fetch_mock.assert_not_called()
         self.assertFalse(self._pending_path(strat).exists())
 
     def test_expired_session_rejected_and_cleaned(self):
@@ -535,3 +736,368 @@ class TestProbeSessionOrchestration(HonorAuthStrategyTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# T58.4 图库二次授权编排（登录第三步 + 同步前探测 + 失效重授权）
+# ---------------------------------------------------------------------------
+from unittest.mock import MagicMock, patch
+
+from providers.honor import gallery_auth as ga_mod
+
+
+class _FakeResp:
+    def __init__(self, body: bytes):
+        import io as _io
+        self._b = _io.BytesIO(body)
+    def read(self, n=-1):
+        return self._b.read(n)
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
+
+class TestGalleryAuthOrchestration(unittest.TestCase):
+    """ensure_gallery_auth / submit_gallery_code / gallery_auth_status 三态。"""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = Path(tempfile.mkdtemp(prefix="t584-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "config.json").write_text(json.dumps({
+            "version": 3, "settings": {}, "accounts": [],
+        }), encoding="utf-8")
+
+    def _strategy(self) -> HonorAuthStrategy:
+        from scheduler import SchedulerManager
+        mg = SchedulerManager(self.tmp)
+        # 直接构造 strategy（不经过账号表——单测形态对齐 TestRenewSession）
+        acc = {"id": "acc-honor-t584", "platform": "honor",
+               "username": "13400000000", "password": ""}
+        return HonorAuthStrategy(auth_manager=mg, account=acc,
+                                  config_dir=self.tmp)
+
+    def _mock_session(self, gallery_ok: bool = True, net_error: bool = False):
+        """构造带 mock 门户会话的 strategy（绕开登录链）。"""
+        strat = self._strategy()
+        sess = MagicMock()
+        sess.csrf_token = "csrf-t584"
+        if net_error:
+            import socket
+            sess._opener.open.side_effect = urllib.error.URLError(socket.timeout("t"))
+        elif gallery_ok:
+            sess._opener.open.side_effect = lambda req, timeout=30: _FakeResp(
+                b'{"code":0,"data":[]}')
+        else:
+            import io as _io2
+            sess._opener.open.side_effect = urllib.error.HTTPError(
+                "u", 403, "F", {}, _io2.BytesIO(
+                    b'{"code":40014,"desc":"User Need two factor authentication"}'))
+        strat.get_session_if_present = MagicMock(return_value=sess)
+        return strat, sess
+
+    def test_login_third_step_auto_triggers_sms(self):
+        """登录成功后 auto_trigger_sms=True → 未授权 → 触发短信 + 挂起。"""
+        strat, sess = self._mock_session(gallery_ok=False)
+        # getSmsCode 路由：queryAlbum 403，getSmsCode 200
+        import io as _io
+        calls = {"n": 0}
+        def mixed_open(req, timeout=30):
+            if "getSmsCode" in req.full_url:
+                calls["n"] += 1
+                return _FakeResp(b'{"code":0,"desc":"success","data":true}')
+            raise urllib.error.HTTPError(req.full_url, 403, "F", {},
+                _io.BytesIO(b'{"code":40014,"desc":"User Need two factor authentication"}'))
+        sess._opener.open.side_effect = mixed_open
+        res = strat.ensure_gallery_auth(auto_trigger_sms=True)
+        self.assertFalse(res["authorized"])
+        self.assertTrue(res["triggered"])
+        self.assertEqual(calls["n"], 1)
+        self.assertIn("***", res["masked_phone"])  # 脱敏
+        # 挂起会话落盘
+        self.assertTrue(strat._gallery_pending_path().exists())
+        # T64.2：发码成功 → 统一 guard 记录落盘（仅时间戳+channel）
+        guard_file = self.tmp / "sms_last_sent.json"
+        self.assertTrue(guard_file.exists())
+        self.assertIn("honor", guard_file.read_text(encoding="utf-8"))
+
+    def test_gallery_pending_with_real_dict_cookies(self):
+        """T62.3：真实 HonorPortalSession（cookies 是 dict）触发短信不应崩。
+
+        旧代码 {c.name:c.value for c in portal.cookies} 把 dict 当 CookieJar
+        迭代 → AttributeError；测试 Fake(MagicMock) 掩盖了该缺陷。
+        """
+        from providers.honor.portal_session import HonorPortalSession
+        strat = self._strategy()
+        portal = HonorPortalSession(
+            {"hc_CSRF_Token": "c", "cloudHonor-agw-cookie": "gw"}, "c",
+            user_id="13400000000",
+        )
+        import io as _io
+        calls = {"n": 0}
+        def mixed_open(req, timeout=30):
+            if "getSmsCode" in req.full_url:
+                calls["n"] += 1
+                return _FakeResp(b'{"code":0,"desc":"success","data":true}')
+            raise urllib.error.HTTPError(req.full_url, 403, "F", {},
+                _io.BytesIO(b'{"code":40014,"desc":"User Need two factor authentication"}'))
+        portal._opener = MagicMock()
+        portal._opener.open.side_effect = mixed_open
+        strat.get_session_if_present = MagicMock(return_value=portal)
+        res = strat.ensure_gallery_auth(auto_trigger_sms=True)
+        self.assertTrue(res["triggered"])
+        self.assertEqual(calls["n"], 1)
+        # pending 落盘且 cookies 以 dict 形态保存
+        pending = ga_mod.load_gallery_pending(strat._gallery_pending_path())
+        self.assertIn("hc_CSRF_Token", pending.get("cookies", {}))
+
+    def test_sms_cooldown_blocks_second_trigger(self):
+        """T63.3：连续两次触发，第二次被拦且不再调 getSmsCode。"""
+        import io as _io
+        strat, sess = self._mock_session(gallery_ok=False)
+        calls = {"n": 0}
+
+        def mixed_open(req, timeout=30):
+            if "getSmsCode" in req.full_url:
+                calls["n"] += 1
+                return _FakeResp(b'{"code":0,"desc":"success","data":true}')
+            raise urllib.error.HTTPError(req.full_url, 403, "F", {}, _io.BytesIO(
+                b'{"code":40014,"desc":"User Need two factor authentication"}'))
+
+        sess._opener.open.side_effect = mixed_open
+        first = strat.ensure_gallery_auth(auto_trigger_sms=True)
+        self.assertTrue(first["triggered"])
+        second = strat.ensure_gallery_auth(auto_trigger_sms=True)
+        self.assertFalse(second["triggered"])
+        self.assertGreater(second["cooldown_remaining_sec"], 0)
+        self.assertEqual(calls["n"], 1)  # 第二次未发 getSmsCode
+
+    def test_sms_cooldown_boundary_299_301(self):
+        """边界：299s 拦（返 1s），301s 放（重新触发）。"""
+        import io as _io
+        strat, sess = self._mock_session(gallery_ok=False)
+        calls = {"n": 0}
+
+        def mixed_open(req, timeout=30):
+            if "getSmsCode" in req.full_url:
+                calls["n"] += 1
+                return _FakeResp(b'{"code":0,"desc":"success","data":true}')
+            raise urllib.error.HTTPError(req.full_url, 403, "F", {}, _io.BytesIO(
+                b'{"code":40014,"desc":"User Need two factor authentication"}'))
+
+        sess._opener.open.side_effect = mixed_open
+        path = strat._gallery_pending_path()
+        for ago, expect_triggered in ((299, False), (301, True)):
+            ga_mod.save_gallery_pending(path, "134******00", {})
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload["created_at"] = time.time() - ago
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            res = strat.ensure_gallery_auth(auto_trigger_sms=True)
+            self.assertEqual(bool(res["triggered"]), expect_triggered, f"ago={ago}")
+            if expect_triggered:
+                self.assertEqual(calls["n"], 1)  # 仅 301s 这一轮真正发了 getSmsCode
+            else:
+                self.assertEqual(res["cooldown_remaining_sec"], 1)
+
+    def test_sms_cooldown_survives_restart(self):
+        """新 strategy 实例（模拟进程重启）读同一 pending，冷却仍有效。"""
+        import io as _io
+        strat, sess = self._mock_session(gallery_ok=False)
+
+        def mixed_open(req, timeout=30):
+            if "getSmsCode" in req.full_url:
+                return _FakeResp(b'{"code":0,"desc":"success","data":true}')
+            raise urllib.error.HTTPError(req.full_url, 403, "F", {}, _io.BytesIO(
+                b'{"code":40014,"desc":"User Need two factor authentication"}'))
+
+        sess._opener.open.side_effect = mixed_open
+        self.assertTrue(strat.ensure_gallery_auth(auto_trigger_sms=True)["triggered"])
+        strat2, sess2 = self._mock_session(gallery_ok=False)
+        sess2._opener.open.side_effect = mixed_open
+        res = strat2.ensure_gallery_auth(auto_trigger_sms=True)
+        self.assertFalse(res["triggered"])
+        self.assertGreater(res["cooldown_remaining_sec"], 0)
+
+    def test_resend_returns_cooldown_status(self):
+        """T63.3：scheduler 重发端点把冷却转成 status=cooldown + 剩余秒数。"""
+        import io as _io
+        strat, sess = self._mock_session(gallery_ok=False)
+        calls = {"n": 0}
+
+        def mixed_open(req, timeout=30):
+            if "getSmsCode" in req.full_url:
+                calls["n"] += 1
+                return _FakeResp(b'{"code":0,"desc":"success","data":true}')
+            raise urllib.error.HTTPError(req.full_url, 403, "F", {}, _io.BytesIO(
+                b'{"code":40014,"desc":"User Need two factor authentication"}'))
+
+        sess._opener.open.side_effect = mixed_open
+        mg = strat.auth_manager
+        rt = MagicMock()
+        rt.strategy = strat
+        mg._require_runtime = MagicMock(return_value=rt)
+        first = mg.gallery_sms_resend("acc-honor-t584")
+        self.assertEqual(first["status"], "ok")
+        second = mg.gallery_sms_resend("acc-honor-t584")
+        self.assertEqual(second["status"], "cooldown")
+        self.assertGreater(second["cooldown_remaining_sec"], 0)
+        self.assertIn("分", second["message"])
+        self.assertEqual(calls["n"], 1)
+
+    def test_sync_probe_no_sms_in_background(self):
+        """同步前探测 auto_trigger_sms=False → 不发短信，仅状态返回。"""
+        strat, sess = self._mock_session(gallery_ok=False)
+        res = strat.ensure_gallery_auth(auto_trigger_sms=False)
+        self.assertFalse(res["authorized"])
+        self.assertTrue(res["need_reauth"])
+        # 未触发挂起（后台不落 pending）
+        self.assertFalse(strat._gallery_pending_path().exists())
+
+    def test_authorized_passthrough(self):
+        """已授权 → 直接放行（标记刷新，不重复探测短流程）。"""
+        strat, sess = self._mock_session(gallery_ok=True)
+        res = strat.ensure_gallery_auth()
+        self.assertTrue(res["authorized"])
+        self.assertFalse(strat._gallery_pending_path().exists())
+
+    def test_network_error_keeps_marker(self):
+        """网络异常 unknown → 不误报失效（保持既有标记态）。"""
+        strat, sess = self._mock_session(net_error=True)
+        # 先落一个已授权标记
+        ga_mod.save_gallery_auth_marker(strat._gallery_marker_path(),
+                                        authorized=True)
+        res = strat.ensure_gallery_auth()
+        self.assertTrue(res["authorized"])
+        self.assertTrue(res.get("unknown"))
+
+    def test_session_401_not_disguised_as_authorized(self):
+        """T64.8 缺陷 A：会话 401 ≠ 图库未授权，也不得回读旧标记冒充已授权。
+
+        probe 返回 session_expired → ensure_gallery_auth 返回 need_login
+        （引导重新登录），而非「authorized: true + unknown」。
+        """
+        strat, sess = self._mock_session(gallery_ok=False)
+        import io as _io401
+        sess._opener.open.side_effect = urllib.error.HTTPError(
+            "u", 401, "Unauthorized", {},
+            _io401.BytesIO(b'{"code":40001,"desc":"User is not logged in: {0}"}'))
+        # 旧标记是「已授权」（正是缺陷现场：401 被美化成绿色徽章）
+        ga_mod.save_gallery_auth_marker(strat._gallery_marker_path(),
+                                        authorized=True)
+        res = strat.ensure_gallery_auth()
+        self.assertFalse(res["authorized"], "401 不得回读旧标记冒充已授权")
+        self.assertTrue(res["need_login"])
+        self.assertTrue(res["session_expired"])
+        self.assertFalse(res.get("unknown"), "401 必须与网络异常分流")
+
+    def test_gallery_status_reports_session_expired(self):
+        """徽章数据源：会话 401 → state=session_expired（不读旧授权标记）。"""
+        strat, sess = self._mock_session(gallery_ok=False)
+        import io as _io401b
+        sess._opener.open.side_effect = urllib.error.HTTPError(
+            "u", 401, "Unauthorized", {},
+            _io401b.BytesIO(b'{"code":40001,"desc":"User is not logged in: {0}"}'))
+        ga_mod.save_gallery_auth_marker(strat._gallery_marker_path(),
+                                        authorized=True)
+        status = strat.gallery_auth_status()
+        self.assertEqual(status["state"], "session_expired")
+
+    def test_gallery_status_authorized_when_probe_200(self):
+        """徽章数据源：探测 200 → authorized（优先于磁盘标记形态）。"""
+        strat, sess = self._mock_session(gallery_ok=True)
+        status = strat.gallery_auth_status()
+        self.assertEqual(status["state"], "authorized")
+
+    def test_no_portal_session_guides_login(self):
+        """无门户会话 → need_login（引导先登录）。"""
+        strat, _ = self._mock_session(gallery_ok=True)
+        strat.get_session_if_present = MagicMock(return_value=None)
+        res = strat.ensure_gallery_auth()
+        self.assertFalse(res["authorized"])
+        self.assertTrue(res["need_login"])
+
+    def test_submit_code_success_flow(self):
+        """输码成功 → 探测恢复 200 → 授权标记落盘 + 挂起清理。"""
+        strat, sess = self._mock_session(gallery_ok=True)
+        # 先挂起 + 未授权标记
+        ga_mod.save_gallery_pending(strat._gallery_pending_path(),
+                                    "134******00", {})
+        ga_mod.save_gallery_auth_marker(strat._gallery_marker_path(),
+                                        authorized=False)
+        res = strat.submit_gallery_code("415390")
+        self.assertTrue(res["ok"], res)
+        # 授权标记 + 挂起清理
+        marker = ga_mod.load_gallery_auth_marker(strat._gallery_marker_path())
+        self.assertTrue(marker["authorized"])
+        self.assertFalse(strat._gallery_pending_path().exists())
+
+    def test_submit_code_posts_real_check(self):
+        """T63.2：strategy 必须真实调用 smsCodeCheck（不再空探 queryAlbum）。"""
+        strat, sess = self._mock_session(gallery_ok=True)
+        ga_mod.save_gallery_pending(strat._gallery_pending_path(), "134******00", {})
+        with patch.object(ga_mod, "submit_gallery_code",
+                          wraps=ga_mod.submit_gallery_code) as spy:
+            res = strat.submit_gallery_code("415390")
+        self.assertTrue(res["ok"], res)
+        spy.assert_called_once()
+        self.assertIs(spy.call_args.args[0], sess)
+        self.assertEqual(spy.call_args.args[1], "415390")
+
+    def test_submit_code_expired_classification(self):
+        """错误码/过期分类上抛给前端，验证码不回显。"""
+        strat, _ = self._mock_session(gallery_ok=False)
+        ga_mod.save_gallery_pending(strat._gallery_pending_path(), "134******00", {})
+        with patch.object(ga_mod, "submit_gallery_code", side_effect=
+                          ga_mod.HonorGalleryAuthError("验证码已过期", kind="expired")):
+            res = strat.submit_gallery_code("415390")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["kind"], "expired")
+        self.assertNotIn("415390", res["detail"])
+
+    def test_submit_code_no_code_on_disk(self):
+        """T63.2：完整提交链路后本地任何文件都不含验证码明文。"""
+        strat, _ = self._mock_session(gallery_ok=True)
+        ga_mod.save_gallery_pending(strat._gallery_pending_path(), "134******00", {})
+        res = strat.submit_gallery_code("415390")
+        self.assertTrue(res["ok"])
+        for p in self.tmp.rglob("*"):
+            if p.is_file():
+                self.assertNotIn("415390",
+                                 p.read_text(encoding="utf-8", errors="ignore"),
+                                 f"验证码泄漏到 {p}")
+
+    def test_submit_code_invalid_format(self):
+        strat, _ = self._mock_session(gallery_ok=True)
+        ga_mod.save_gallery_pending(strat._gallery_pending_path(), "134******00", {})
+        for bad in ("12345", "abc123", ""):
+            res = strat.submit_gallery_code(bad)
+            self.assertFalse(res["ok"], f"应拒绝 {bad!r}")
+
+    def test_submit_code_still_unauthorized(self):
+        """验证码未生效（确认接口拒绝）→ 明确可重试提示。"""
+        strat, sess = self._mock_session(gallery_ok=False)
+        ga_mod.save_gallery_pending(strat._gallery_pending_path(), "134******00", {})
+        res = strat.submit_gallery_code("415390")
+        self.assertFalse(res["ok"])
+        self.assertIn("重试", res["detail"])
+
+    def test_gallery_auth_status_three_states(self):
+        """徽章态：none/authorized/expired（T64.8 后探测优先，200 即 authorized）。"""
+        # none：无会话文件 + 无标记
+        strat, _ = self._mock_session(gallery_ok=True)
+        strat.get_session_if_present = MagicMock(return_value=None)
+        self.assertEqual(strat.gallery_auth_status()["state"], "none")
+        # authorized：探测 200（真实授权，优先于磁盘形态）
+        strat2, _ = self._mock_session(gallery_ok=True)
+        ga_mod.save_gallery_auth_marker(strat2._gallery_marker_path(),
+                                        authorized=True, masked_phone="134******00")
+        st = strat2.gallery_auth_status()
+        self.assertEqual(st["state"], "authorized")
+        self.assertEqual(st["masked_phone"], "134******00")
+        # expired：无会话可探 + 磁盘标记 authorized=False
+        strat3, _ = self._mock_session(gallery_ok=True)
+        strat3.get_session_if_present = MagicMock(return_value=None)
+        ga_mod.save_gallery_auth_marker(strat3._gallery_marker_path(),
+                                        authorized=False)
+        self.assertEqual(strat3.gallery_auth_status()["state"], "expired")

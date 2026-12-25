@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import threading
 import secrets
 import struct
 from typing import Any
@@ -177,8 +178,15 @@ def b64d(text: str) -> bytes:
         raise CryptoError(f"base64 解码失败: {exc}") from exc
 
 
+_KEY_GEN_LOCK = threading.Lock()
+
+
 def load_or_create_key(path) -> bytes:
-    """读取或生成 32 字节机器密钥（原子创建 + chmod 600）。"""
+    """读取或生成 32 字节机器密钥（原子创建 + chmod 600）。
+
+    进程内单飞锁：并发首建同一 path 时避免 Windows 上 os.replace 与
+    打开中的句柄竞态（实测 PermissionError / 部分写 → 长度异常文件）。
+    """
     path = str(path)
     try:
         with open(path, "rb") as fh:
@@ -189,20 +197,41 @@ def load_or_create_key(path) -> bytes:
         return key
     if key:
         raise CryptoError(f"密钥文件长度异常（{len(key)} 字节），请检查 {path}")
-    key = secrets.token_bytes(KEY_LEN)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, key)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return key
+    with _KEY_GEN_LOCK:
+        # 双检：等锁期间可能已被并发调用者创建
+        try:
+            with open(path, "rb") as fh:
+                key = fh.read()
+        except FileNotFoundError:
+            key = b""
+        if len(key) == KEY_LEN:
+            return key
+        if key:
+            raise CryptoError(
+                f"密钥文件长度异常（{len(key)} 字节），请检查 {path}")
+        key = secrets.token_bytes(KEY_LEN)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        # O_BINARY：Windows 默认文本模式会把 0x0A 转成 0x0D0A——32B 密钥含
+        # 0x0A 时落盘 33 字节 → 加载失败（偶发 12.5% 概率，实测复现）。Linux
+        # 上 O_BINARY 为 0，不影响。
+        fd = os.open(
+            tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            | getattr(os, "O_BINARY", 0),
+            0o600)
+        try:
+            written = os.write(fd, key)
+            if written != KEY_LEN:  # 部分写防御（Windows 罕见）
+                raise OSError(f"key write partial: {written}/{KEY_LEN}")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return key
 
 
 # ---------- 文本信封（config.json 中的 password_enc） ----------

@@ -94,7 +94,9 @@ class PasswordLoginSession:
     """
 
     def __init__(self, user: str = "", password: str = "",
-                 device_id: str | None = None) -> None:
+                 device_id: str | None = None,
+                 guard_dir: Any = None,
+                 force: bool = False) -> None:
         self.user = user
         self.password = password
         self.device_id = device_id or ("wb_" + str(uuid.uuid4()))
@@ -108,6 +110,10 @@ class PasswordLoginSession:
         self.flag: int | None = None
         self.verify_key = ""
         self.identity_session = ""
+        # T64.4b：统一短信冷却目录（None = 纯单测场景跳过 guard）
+        self.guard_dir = guard_dir
+        # T64.5：强制重发（绕冷却；由上层显式确认后传入）
+        self.force = force
 
     # -- 状态 --
 
@@ -116,6 +122,28 @@ class PasswordLoginSession:
 
     def state(self) -> dict[str, Any]:
         return {"stage": self.stage, "created_at": self.created_at}
+
+    def _guard_allows_code(self, channel: str) -> tuple[bool, int]:
+        """T64.4b：发码前统一冷却检查（guard_dir=None 时恒放行）。"""
+        if self.guard_dir is None or self.force:
+            return True, 0
+        try:
+            from providers import sms_guard
+            res = sms_guard.check_sms_guard(
+                "xiaomi", self.guard_dir, channel=channel)
+            return bool(res.get("allowed")), int(res.get("cooldown_remaining_sec") or 0)
+        except Exception:  # noqa: BLE001 - guard 故障不阻断登录
+            return True, 0
+
+    def _guard_record_code(self, channel: str) -> None:
+        if self.guard_dir is None:
+            return
+        try:
+            from providers import sms_guard
+            sms_guard.record_sms_sent(
+                "xiaomi", self.guard_dir, channel=channel)
+        except Exception as exc:  # noqa: BLE001 - 记录失败不阻断
+            logger.warning("xiaomi 2fa code guard record failed: %s", exc)
 
     # -- 主入口 --
 
@@ -208,6 +236,15 @@ class PasswordLoginSession:
 
     def _send_ticket(self, captcha_code: str | None = None) -> dict[str, Any]:
         key = self.verify_key
+        # T64.4b：发码前统一冷却检查（phone→sms / email→email）
+        guard_channel = "sms" if key == "Phone" else "email"
+        allowed, remaining = self._guard_allows_code(guard_channel)
+        if not allowed:
+            logger.info(
+                "xiaomi 2fa code guard cooldown (channel=%s remaining=%ss)",
+                guard_channel, remaining)
+            return {"status": "cooldown", "channel": guard_channel,
+                    "cooldown_remaining_sec": remaining}
         _, body, _ = _req(
             self.cookies,
             f"{PASSPORT}/identity/auth/verify{key}"
@@ -233,6 +270,7 @@ class PasswordLoginSession:
             raise PasswordLoginError(
                 f"验证码发送失败（code={res2.get('code')} {res2.get('desc')}）")
         self.stage = "2fa_wait"
+        self._guard_record_code(guard_channel)
         return {"status": "2fa", "target": masked,
                 "channel": "phone" if key == "Phone" else "email"}
 

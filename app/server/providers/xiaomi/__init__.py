@@ -561,7 +561,9 @@ class XiaomiAuthStrategy(BaseAuthStrategy):
 
         兼容旧版（0.3.30/0.3.31）「记住密码」密文：配置缺密码时一次性
         解密迁移使用，成功后清除旧密文（提示到「同步设置」重新保存）。
+        T64.5：payload.force_sms=True 时强制重发（绕统一冷却，日志留痕）。
         """
+        force_sms = bool(payload.get("force_sms"))
         del payload  # 凭据不再来自前端表单，保留参数与 API 签名兼容
         now = time.time()
         if now < self._pwd_cooldown_until:
@@ -586,7 +588,10 @@ class XiaomiAuthStrategy(BaseAuthStrategy):
                     password = ""
         if not user or not password:
             return {"status": "error", "message": self.credentials_hint}
-        session = PasswordLoginSession(user, password)
+        session = PasswordLoginSession(
+            user, password,
+            guard_dir=Path(self.store.auth_file).parent,  # T64.4b 统一冷却
+            force=force_sms)  # T64.5 强制重发绕冷却
         self._pwd_login = session
         try:
             res = session.start()

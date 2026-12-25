@@ -228,7 +228,6 @@ class SyncDaemon:
             self._auth_ready_event.set()
             self.notifier.reset_auth_cooldown()
             self.write_health()
-            self._immediate_sync_event.set()
             logger.info("Silent auto-relogin succeeded; session restored.")
             return True
         except InvalidCredentialsError as exc:
@@ -283,9 +282,6 @@ class SyncDaemon:
             ):
                 if await asyncio.to_thread(self.authenticator.persist_cookie_jar_if_changed):
                     logger.info("CAS cookie jar rotated at runtime; persisted to disk.")
-            if not was_valid and reloaded:
-                # Credentials just recovered while running: kick off a sync promptly.
-                self._immediate_sync_event.set()
             return True
         except AuthExpiredError as exc:
             if await self._try_silent_auto_relogin():
@@ -399,13 +395,14 @@ class SyncDaemon:
             self._immediate_sync_event.set()
 
     async def scheduler_loop(self) -> None:
-        """Wait for valid auth and execute syncs on startup + cron/watch schedule."""
+        """Wait for valid auth and execute syncs on cron/watch schedule only.
+
+        Patch 0013: startup sync removed. Syncs run only on cron/watch
+        schedule or explicit request_immediate_sync().
+        """
         await self._auth_ready_event.wait()
         if self._stop_event.is_set():
             return
-
-        if self.config.run_on_startup:
-            await self.execute_sync_once(mode="startup")
 
         while not self._stop_event.is_set():
             if not self._auth_valid:

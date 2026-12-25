@@ -16,6 +16,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -279,6 +280,55 @@ class TestTgtAwareness(unittest.TestCase):
         path.write_text(json.dumps(envelope), encoding="utf-8")
         restored = ps.load_portal_session(path, key=self.key, account_id=ACCOUNT)
         self.assertFalse(restored.has_tgt)
+
+
+class TestPortalSessionOpener(unittest.TestCase):
+    """T62.1：真实落盘会话必须自带 opener（图库 API 依赖，非 Fake 才能发现）。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="honor-opener-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.key = crypto_box.load_or_create_key(self.tmp / "secret.key")
+
+    def test_fresh_session_has_opener(self):
+        portal = ps.HonorPortalSession(
+            {"hc_CSRF_Token": "c", "cloudHonor-agw-cookie": "gw"}, "c",
+        )
+        self.assertIsNotNone(portal._opener)
+        self.assertTrue(hasattr(portal._opener, "open"))
+
+    def test_loaded_session_has_opener(self):
+        # 落盘 → 加载（真实路径，无 Fake）→ opener 仍可用
+        portal = ps.HonorPortalSession(
+            {"hc_CSRF_Token": "c", "cloudHonor-agw-cookie": "gw"}, "c",
+            user_id="u",
+        )
+        path = self.tmp / ps.portal_session_filename(ACCOUNT)
+        ps.save_portal_session(portal, path, key=self.key, account_id=ACCOUNT)
+        restored = ps.load_portal_session(path, key=self.key, account_id=ACCOUNT)
+        self.assertIsNotNone(restored._opener)
+        self.assertTrue(hasattr(restored._opener, "open"))
+
+    def test_opener_jar_has_portal_cookies_except_tgt(self):
+        portal = ps.HonorPortalSession(
+            {"hc_CSRF_Token": "c", "cloudHonor-agw-cookie": "gw",
+             "CASTGC": "tgt-secret"}, "c",
+        )
+        # 从 opener 的 CookieProcessor 取出 jar 验证 cookie 注入
+        jar = next(
+            h for h in portal._opener.handlers
+            if isinstance(h, urllib.request.HTTPCookieProcessor)
+        ).cookiejar
+        names = {c.name for c in jar}
+        self.assertIn("hc_CSRF_Token", names)
+        self.assertIn("cloudHonor-agw-cookie", names)
+        self.assertNotIn("CASTGC", names)  # TGT 不留门户域
+
+    def test_opener_setter_allows_injection(self):
+        portal = ps.HonorPortalSession({}, "c")
+        sentinel = object()
+        portal._opener = sentinel
+        self.assertIs(portal._opener, sentinel)
 
 
 class TestCompleteLoginTgtDetection(unittest.TestCase):

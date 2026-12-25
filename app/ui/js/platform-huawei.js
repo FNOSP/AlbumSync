@@ -45,8 +45,9 @@ PlatformUI.register("huawei", {
           <div class="btn-row" style="margin-top:8px">
             <input type="text" class="code-input" id="twofa-code" maxlength="6" placeholder="______" inputmode="numeric">
             <button class="btn primary" id="btn-2fa" onclick="submit2fa()">提交验证码</button>
+            <button class="btn" id="btn-2fa-resend" style="align-self:end" onclick="huaweiResend2fa()">重发验证码</button>
           </div>
-          <div class="tip" style="margin-top:6px;color:var(--muted);font-size:12px">验证码 10 分钟内有效；验证通过后设备将被信任，后续会话过期可静默自动重登。</div>
+          <div class="tip" id="twofa-resend-tip" style="margin-top:6px;color:var(--muted);font-size:12px">验证码 10 分钟内有效；验证通过后设备将被信任，后续会话过期可静默自动重登。发送间隔受 5 分钟冷却保护（防风控）。</div>
         </div>
       </div>`;
   },
@@ -170,4 +171,28 @@ async function submit2fa() {
     }
   } catch (e) { toast(e.message, "err"); }
   finally { btn.disabled = false; refreshAuth(); }
+}
+
+/* T64.6：重发华为验证码（统一端点：冷却中会返回 cooldown + 强制链接）。 */
+async function huaweiResend2fa() {
+  const id = curId(); if (!id) return;
+  const btn = $("btn-2fa-resend");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api(`accounts/${id}/auth/sms/force-resend`, { method: "POST", body: {} });
+    const consumed = await SmsResendUI.handleResendResponse(r, {
+      btnId: "btn-2fa-resend",
+      tipId: "twofa-resend-tip",
+      normalText: "重发验证码",
+      onOk: () => { showTwoFa(null, "验证码已重新发送，请查收并输入："); },
+    });
+    if (consumed) return;
+    const msg = r.message || "重发失败，请稍后再试";
+    toast(msg, "err");
+  } catch (e) {
+    toast("重发失败：" + e.message, "err");
+  } finally {
+    const ent = SmsResendUI._timers.get("btn-2fa-resend");
+    if (!ent && btn) btn.disabled = false;
+  }
 }

@@ -152,7 +152,6 @@ DEFAULT_ACCOUNT: dict[str, Any] = {
     "cron": "0 3 * * *",
     "watch_interval": None,  # 秒；与 cron 二选一，均空时 daemon 兜底 2h
     "keepalive_interval": 60,
-    "run_on_startup": True,
     "full_scan_interval_hours": 168.0,
     "webhook_url": None,
     "telegram_chat_id": None,
@@ -164,7 +163,7 @@ DEFAULT_ACCOUNT: dict[str, Any] = {
 _ACCOUNT_BOOL_KEYS = (
     "enabled", "set_exif_datetime", "xmp_sidecar", "skip_videos", "skip_photos",
     "skip_live_photos", "skip_bursts", "only_favorites", "auto_delete",
-    "delete_after_download", "run_on_startup",
+    "delete_after_download",
 )
 _ACCOUNT_STR_KEYS = (
     "id", "owner", "platform", "name", "username", "password", "domain", "photos_dir",
@@ -262,6 +261,17 @@ def _allowed_storage_roots(extra: list[str] | None = None,
     return out
 
 
+def is_dev_mode() -> bool:
+    """本地开发模式判定（T61.2）：仅当进程显式设置环境变量 ALBUM_SYNC_DEV=1 时为 True。
+
+    **严格边界**：fnOS 生产/fpk 构建绝不设置该变量（manifest/launcher 无此 env）；
+    仅本地 `ALBUM_SYNC_DEV=1 python app/server/server.py` 直跑时生效。
+    该开关只放宽「照片存储目录」的手输白名单以适配本机文件系统（Windows/无 /vol* 卷），
+    不改变认证、身份、越权隔离等任何其他安全约束。
+    """
+    return os.environ.get("ALBUM_SYNC_DEV", "") == "1"  # 精确匹配，不 strip（安全从严）
+
+
 def resolve_storage_dir(raw: str, *, extra_roots: list[str] | None = None) -> tuple[str, str]:
     """校验并归一照片存储目录：strip → isabs → realpath → commonpath 白名单。
 
@@ -270,11 +280,17 @@ def resolve_storage_dir(raw: str, *, extra_roots: list[str] | None = None) -> tu
 
     **禁止字符串 startswith 前缀判断**（'/vol1abc' 会误过）；用 os.path.commonpath
     确保目标真实落在某个允许根内（含符号链接与 '..' 逃逸也已由 realpath 消除）。
+
+    T61.2 dev 例外：仅 `is_dev_mode()`（ALBUM_SYNC_DEV=1）时，对本机任意绝对路径放行
+    （realpath 归一后直接返回）；生产环境此分支不可达，白名单约束不变。
     """
     raw_s = str(raw or "").strip()
     if not raw_s or not os.path.isabs(raw_s):
         return "", "必须为绝对路径（如 /vol1/1000/photos）"
     p = os.path.realpath(os.path.normpath(raw_s))
+    if is_dev_mode():
+        # 本地 dev：允许手输本机绝对路径（用于无 /vol* 卷的 Windows/开发机测试）
+        return p, ""
     roots = _allowed_storage_roots(extra_roots)
     if not roots:
         return "", "未检测到可用的授权存储卷（/vol* 或 data-share），无法校验目录边界"
@@ -826,7 +842,6 @@ class AppConfig:
             cron=(str(account["cron"]).strip() or None) if account.get("cron") else None,
             watch_interval=account.get("watch_interval"),
             keepalive_interval=int(account.get("keepalive_interval") or 60),
-            run_on_startup=bool(account.get("run_on_startup")),
             full_scan_interval_hours=account.get("full_scan_interval_hours"),
             webhook_url=(str(account["webhook_url"]).strip() or None) if account.get("webhook_url") else None,
             telegram_chat_id=(str(account["telegram_chat_id"]).strip() or None) if account.get("telegram_chat_id") else None,
@@ -1355,10 +1370,23 @@ class AccountRuntime:
             self.client.heartbeat_check()
         except Exception as exc:
             return {"status": "error", "message": f"登录成功但会话校验失败: {exc}", "output": lines}
+        # T58.4/T58.5 登录第三步：荣耀图库二次授权自动衔接（用户视角：账密→
+        # 图片验证码→短信验证码→登录完成；连续体验不弹新页）
+        gallery_step: dict[str, Any] = {}
+        ensure_gallery = getattr(self.strategy, "ensure_gallery_auth", None)
+        if callable(ensure_gallery):
+            logger.info("honor login: gallery step engaged (post-login hook)")
+            try:
+                gallery_step = ensure_gallery(auto_trigger_sms=True)
+            except Exception as exc:  # noqa: BLE001 - 授权步骤失败不阻断登录成功
+                lines.append(f"图库授权衔接失败（可在账号页重试）: {exc}")
+                logger.warning("honor login: gallery step failed: %s", exc)
+                gallery_step = {"authorized": False, "triggered": False}
         return {
             "status": "ok",
             "message": self.strategy.login_success_hint,
             "user_id": getattr(session, "user_id", "") or "",
+            "gallery_step": gallery_step,
             "output": lines,
         }
 
@@ -1376,6 +1404,37 @@ class AccountRuntime:
                 "status": "ok",
                 "image": f"data:image/png;base64,{r.get('image_b64', '')}",
             }
+
+    # ---------- T58.5 荣耀图库授权（登录第三步续 + 状态徽章） ----------
+
+    def gallery_sms_submit(self, code: str) -> dict[str, Any]:
+        """登录第三步：提交图库短信验证码（strategy.submit_gallery_code）。"""
+        code = str(code or "").strip()
+        if not re.fullmatch(r"\d{6}", code):
+            return {"status": "error", "message": "验证码须为 6 位数字"}
+        submit_fn = getattr(self.strategy, "submit_gallery_code", None)
+        if submit_fn is None:
+            return {"status": "error", "message": "当前平台不支持图库授权"}
+        with self._log_ctx():
+            try:
+                r = submit_fn(code)
+            except Exception as exc:  # noqa: BLE001
+                return {"status": "error", "message": f"图库授权提交失败: {exc}"}
+            if r.get("ok"):
+                return {"status": "gallery_authorized",
+                        "message": "图库授权成功，账号就绪"}
+            return {"status": "error", "message": str(r.get("detail") or "验证码未生效")}
+
+    def gallery_status(self) -> dict[str, Any]:
+        """图库授权态徽章数据（前端三态渲染）。"""
+        status_fn = getattr(self.strategy, "gallery_auth_status", None)
+        if status_fn is None:
+            return {"status": "ok", "gallery": {"state": "unsupported"}}
+        try:
+            return {"status": "ok", "gallery": status_fn()}
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "ok", "gallery": {"state": "none"},
+                    "message": str(exc)[:100]}
 
     def import_curl(self, curl_text: str) -> dict[str, Any]:
         text = str(curl_text or "").strip()

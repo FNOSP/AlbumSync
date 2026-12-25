@@ -15,6 +15,8 @@ from __future__ import annotations
 import http.cookiejar
 import json
 import logging
+import re
+import shlex
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -93,6 +95,47 @@ class HonorPortalSession:
     def has_tgt(self) -> bool:
         """是否持有信任浏览器 TGT（续期快路可用信号）。"""
         return bool(self.tgt_cookie_names)
+
+    @property
+    def _opener(self) -> "urllib.request.OpenerDirector":
+        """图库/门户 API 共用的 opener（cookie jar 由扁平 cookies 构造）。
+
+        T62.1：真实落盘加载的 HonorPortalSession 此前无 _opener，图库 API
+        （gallery_client/gallery_auth）调用 portal_session._opener.open() 会
+        AttributeError；测试用自带 opener 的 Fake 掩盖了该缺陷。
+
+        cookies 是落盘形态（扁平 dict，丢 domain 属性），按门户 host 注入 jar
+        （与 _heartbeat_ok 同策略）：跳过 CASTGC（TGT 留给 CAS 域续期链），
+        path=/，懒构造并缓存。setter 允许测试注入 mock opener。
+        """
+        cached = getattr(self, "_opener_cache", None)
+        if cached is not None:
+            return cached
+        from providers.honor import cas_client as _hc
+        jar = http.cookiejar.CookieJar()
+        portal_host = _host_of(_hc.PORTAL_BASE)
+        cookie_secure = _hc.PORTAL_BASE.startswith("https")
+        for name, value in self.cookies.items():
+            if not value or name in ("CASTGC",):
+                continue
+            jar.set_cookie(http.cookiejar.Cookie(
+                version=0, name=name, value=value,
+                port=None, port_specified=False,
+                domain=portal_host, domain_specified=False,
+                domain_initial_dot=False,
+                path="/", path_specified=True,
+                secure=cookie_secure, expires=None, discard=True,
+                comment=None, comment_url=None, rest={}, rfc2109=False,
+            ))
+        cached = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar)
+        )
+        self._opener_cache = cached
+        return cached
+
+    @_opener.setter
+    def _opener(self, value: Any) -> None:
+        self._opener_cache = value
 
 
 def _exchange_code_for_session(sess: HonorCasSession, callback_url: str) -> None:
@@ -277,6 +320,91 @@ def portal_session_filename(account_id: str) -> str:
     return f"honor_{safe}_portal.json"
 
 
+def import_curl_session(
+    curl_text: str,
+    *,
+    user_id: str = "",
+    probe: bool = True,
+) -> HonorPortalSession:
+    """T62.2：从浏览器 Copy as cURL 导入荣耀门户会话（华为同款保底通道）。
+
+    与华为 parse_curl_command 的差异：荣耀 cURL 无 Csrftoken 头/userid 头，
+    凭据全在 cookie 里（hc_CSRF_Token）；故这里只提取 cookie header，
+    不强制华为专有头。解析 → 校验 csrf → 心跳探活（probe=True）→ 返回未落盘会话。
+
+    Raises:
+        HonorPortalSessionError: cURL 无 cookie / 缺 hc_CSRF_Token / 心跳不通。
+    """
+    text = str(curl_text or "").strip()
+    if not text:
+        raise HonorPortalSessionError("cURL 内容为空")
+    # 合并 bash/cmd 续行；Windows PowerShell 反引号续行
+    text = re.sub(r"\\\r?\n", " ", text)
+    text = re.sub(r"\^\r?\n", " ", text)
+    try:
+        tokens = shlex.split(text)
+    except ValueError as exc:
+        raise HonorPortalSessionError(f"cURL 解析失败: {exc}") from exc
+
+    cookies: dict[str, str] = {}
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-H", "--header") and i + 1 < len(tokens):
+            hdr = tokens[i + 1]
+            i += 2
+            if ":" in hdr:
+                key, val = hdr.split(":", 1)
+                if key.strip().lower() == "cookie":
+                    cookies.update(_parse_cookie_kv(val.strip()))
+            continue
+        if tok in ("-b", "--cookie") and i + 1 < len(tokens):
+            cookies.update(_parse_cookie_kv(tokens[i + 1]))
+            i += 2
+            continue
+        if tok.startswith("--cookie="):
+            cookies.update(_parse_cookie_kv(tok.split("=", 1)[1]))
+            i += 1
+            continue
+        i += 1
+
+    if not cookies:
+        raise HonorPortalSessionError(
+            "cURL 中未找到 cookie（请复制 cloud.honor.com 域下已登录请求）"
+        )
+    csrf = cookies.get(PORTAL_CSRF_COOKIE, "")
+    if not csrf:
+        raise HonorPortalSessionError(
+            f"cURL 缺 {PORTAL_CSRF_COOKIE} cookie（请复制门户域已登录请求）"
+        )
+
+    portal = HonorPortalSession(
+        cookies=cookies, csrf_token=csrf, user_id=user_id,
+    )
+    if probe:
+        code, desc, uid = _portal_heartbeat(portal, csrf)
+        if code != 0:
+            raise HonorPortalSessionError(
+                f"导入会话心跳探活失败（code={code} desc={desc}），请重新复制 cURL"
+            )
+        portal.user_id = uid or user_id
+    return portal
+
+
+def _parse_cookie_kv(cookie_str: str) -> dict[str, str]:
+    """解析 'name=v; name2=v2' cookie header 为 dict（轻量，无华为语义）。"""
+    out: dict[str, str] = {}
+    for pair in str(cookie_str).split(";"):
+        part = pair.strip()
+        if not part or "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name = name.strip()
+        if name:
+            out[name] = value.strip()
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 内部
 # ---------------------------------------------------------------------------
@@ -324,7 +452,11 @@ def _portal_heartbeat(sess: HonorCasSession, csrf: str) -> tuple[int, str, str]:
     desc = str(data.get("desc", ""))
     user_id = ""
     if code == 0:
-        user_id = str((data.get("data") or {}).get("userId", "") or "")
+        # 实测心跳 data 可能是 bool true（非 dict）或 {"userId": ...}；
+        # 非 dict 时 user_id 留空（导入场景由账号用户名兜底），不可盲调用 .get
+        payload = data.get("data")
+        if isinstance(payload, dict):
+            user_id = str(payload.get("userId", "") or "")
     return code, desc, user_id
 
 

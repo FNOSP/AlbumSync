@@ -263,6 +263,28 @@ class ICloudClient:
             logger.warning("icloud trusted phone lookup failed: %s", exc)
             return []
 
+    def _sms_guard_dir(self) -> Path:
+        """T64.4：guard 记录目录 = 会话文件所在目录（账号目录）。"""
+        return self.session_path.parent
+
+    def _guard_allows_code(self, channel: str) -> tuple[bool, int]:
+        """T64.4：统一冷却检查。push 豁免；返回 (allowed, remaining_sec)。"""
+        try:
+            from providers import sms_guard
+            res = sms_guard.check_sms_guard(
+                "icloud", self._sms_guard_dir(), channel=channel)
+            return bool(res.get("allowed")), int(res.get("cooldown_remaining_sec") or 0)
+        except Exception:  # noqa: BLE001 - guard 故障不阻断登录主流程
+            return True, 0
+
+    def _guard_record_code(self, channel: str) -> None:
+        try:
+            from providers import sms_guard
+            sms_guard.record_sms_sent(
+                "icloud", self._sms_guard_dir(), channel=channel)
+        except Exception as exc:  # noqa: BLE001 - 记录失败不阻断
+            logger.warning("icloud 2fa code guard record failed: %s", exc)
+
     def _set_pending_challenge(self, service: Any, *, trigger_push: bool = False) -> None:
         if bool(getattr(service, "requires_2fa", False)):
             channels: list[dict[str, Any]] = [
@@ -271,26 +293,39 @@ class ICloudClient:
             push_ok = False
             sms_device: Any | None = None
             sms_device_id: Any | None = None
+            sms_cooldown_remaining = 0
             if trigger_push:
                 # 只有网页触发的登录才推送，避免 daemon 后台重登额外打扰用户。
                 phones = self._trusted_phones(service)
+                # T64.4：push 豁免冷却（Apple 侧触发），但仍记录发送时间点。
                 push_ok = self._trigger_push(service)
+                if push_ok:
+                    self._guard_record_code("push")
                 if phones and not push_ok:
                     # 推送未触发成功时退回短信通道，避免用户面对「验证码已发送」却无码可填。
-                    sms_device = phones[0]
-                    sms_device_id = self._phone_device_id(sms_device, 0)
-                    send_sms = getattr(service, "send_2fa_code_sms", None)
-                    try:
-                        sent = bool(send_sms(sms_device_id)) if send_sms is not None else False
-                    except Exception as exc:
-                        logger.warning("icloud 2FA SMS sending failed: %s", exc)
-                        sent = False
-                    if sent:
-                        channels.append(self._phone_channel(sms_device, 0))
-                        logger.info("icloud 2FA SMS code sent, account=%s", self.apple_id)
+                    # T64.4：短信退路受统一冷却约束——冷却中不发码，改为提示。
+                    allowed, sms_cooldown_remaining = self._guard_allows_code("sms")
+                    if allowed:
+                        sms_device = phones[0]
+                        sms_device_id = self._phone_device_id(sms_device, 0)
+                        send_sms = getattr(service, "send_2fa_code_sms", None)
+                        try:
+                            sent = bool(send_sms(sms_device_id)) if send_sms is not None else False
+                        except Exception as exc:
+                            logger.warning("icloud 2FA SMS sending failed: %s", exc)
+                            sent = False
+                        if sent:
+                            channels.append(self._phone_channel(sms_device, 0))
+                            self._guard_record_code("sms")
+                            logger.info("icloud 2FA SMS code sent, account=%s", self.apple_id)
+                        else:
+                            sms_device = None
+                            sms_device_id = None
                     else:
-                        sms_device = None
-                        sms_device_id = None
+                        logger.info(
+                            "icloud 2fa sms guard cooldown (remaining=%ss)",
+                            sms_cooldown_remaining,
+                        )
             self._pending = {
                 "flow": "2fa",
                 "channels": channels,
@@ -312,6 +347,11 @@ class ICloudClient:
                 raise TwoFactorRequiredError("验证码已推送至受信任 Apple 设备，请输入 6 位验证码")
             if sms_device is not None:
                 raise TwoFactorRequiredError("推送未送达，验证码已改为短信发送，请输入 6 位验证码")
+            if sms_cooldown_remaining > 0:
+                raise TwoFactorRequiredError(
+                    f"验证码发送冷却中（距上次发送不足 5 分钟，剩 {sms_cooldown_remaining} 秒）；"
+                    f"可在受信任 Apple 设备上查看此前推送的验证码，或稍后重试"
+                )
             raise TwoFactorRequiredError(
                 "请在受信任 Apple 设备上查看 6 位验证码；若长时间未收到，请重新登录以再次触发推送"
             )
@@ -321,8 +361,18 @@ class ICloudClient:
                 if not devices:
                     raise TwoFactorRequiredError("iCloud 需要两步验证，但未找到可接收验证码的受信任设备")
                 device = devices[0]
+                # T64.4：2SA 设备码按 sms 通道保守拦截（设备对象无法区分推送/短信）。
+                allowed, remaining = self._guard_allows_code("sms")
+                if not allowed:
+                    logger.info(
+                        "icloud 2sa code guard cooldown (remaining=%ss)", remaining)
+                    raise TwoFactorRequiredError(
+                        f"验证码发送冷却中（距上次发送不足 5 分钟，剩 {remaining} 秒），"
+                        f"请稍后重试或在设备上查看此前发送的验证码"
+                    )
                 if not service.send_verification_code(device):
                     raise HwCloudError("iCloud 两步验证码发送失败，请稍后重试")
+                self._guard_record_code("sms")
             except Exception as exc:
                 translated = self._translate(exc)
                 raise translated from exc

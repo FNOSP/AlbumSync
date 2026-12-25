@@ -39,8 +39,9 @@ PlatformUI.register("icloud", {
           <div class="btn-row" style="margin-top:8px">
             <input type="text" class="code-input" id="icloud-twofa-code" maxlength="6" placeholder="______" inputmode="numeric" autocomplete="one-time-code">
             <button class="btn primary" id="icloud-btn-2fa" onclick="iCloudSubmit2fa()">提交验证码</button>
+            <button class="btn" id="icloud-btn-2fa-resend" style="align-self:end" onclick="iCloudResend2fa()">重发验证码</button>
           </div>
-          <div class="tip" style="margin-top:6px;color:var(--muted);font-size:12px">验证码为 6 位数字。验证通过后会保存受信任会话，后续过期可自动尝试恢复。</div>
+          <div class="tip" id="icloud-resend-tip" style="margin-top:6px;color:var(--muted);font-size:12px">验证码为 6 位数字。验证通过后会保存受信任会话，后续过期可自动尝试恢复。短信/设备码发送间隔受 5 分钟冷却保护（防风控）。</div>
         </div>
       </div>`;
   },
@@ -174,3 +175,28 @@ async function iCloudSubmit2fa() {
     refreshAuth();
   }
 }
+
+/* T64.6：重发 iCloud 验证码（统一端点：冷却中返回 cooldown + 强制链接）。 */
+async function iCloudResend2fa() {
+  const id = curId(); if (!id) return;
+  const btn = $("icloud-btn-2fa-resend");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api(`accounts/${id}/auth/sms/force-resend`, { method: "POST", body: {} });
+    const consumed = await SmsResendUI.handleResendResponse(r, {
+      btnId: "icloud-btn-2fa-resend",
+      tipId: "icloud-resend-tip",
+      normalText: "重发验证码",
+      onOk: () => { $("icloud-twofa-code").value = ""; },
+    });
+    if (consumed) return;
+    const msg = r.message || "重发失败，请稍后再试";
+    toast(msg, "err");
+  } catch (e) {
+    toast("重发失败：" + e.message, "err");
+  } finally {
+    const ent = SmsResendUI._timers.get("icloud-btn-2fa-resend");
+    if (!ent && btn) btn.disabled = false;
+  }
+}
+

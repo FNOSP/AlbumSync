@@ -150,3 +150,19 @@ class DeriveKeyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeyBinaryWriteTest(unittest.TestCase):
+    """Windows 文本模式 0x0A→0x0D0A 转换防御（32B 含 0x0A 落盘必须仍 32B）。"""
+
+    def test_key_with_newline_byte_roundtrip(self) -> None:
+        import secrets as _secrets
+        for trial in range(20):  # 20 次保证覆盖 0x0A 出现
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "secret.key"
+                real = cb.load_or_create_key(path)
+                size = os.stat(path).st_size
+                self.assertEqual(size, 32,
+                                 f"trial {trial}: 落盘 {size}B（应为 32B，"
+                                 f"0x0A 被文本模式转换）")
+                self.assertEqual(cb.load_or_create_key(path), real)

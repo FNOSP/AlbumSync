@@ -59,6 +59,7 @@ PlatformUI.register("xiaomi", {
           <div class="lt-grid-btn">
             <label>验证码 <input id="pwd-2fa-code" placeholder="短信/邮箱验证码" autocomplete="off"></label>
             <button class="btn" id="btn-pwd-verify" style="align-self:end" onclick="pwdLoginVerify()">提交验证码</button>
+            <button class="btn" id="btn-pwd-2fa-resend" style="align-self:end" onclick="xiaomiResend2fa()">重发验证码</button>
           </div>
         </div>
         <div id="pwd-msg" style="margin-top:10px"></div>
@@ -275,6 +276,31 @@ async function pwdLoginVerify() {
   } catch (e) {
     $("pwd-msg").innerHTML = `<div class="banner err">${esc(e.message)}</div>`;
   } finally { btn.disabled = false; }
+}
+
+/* T64.6：重发小米验证码（统一端点：重走密码登录触发发码；冷却中返回
+ * cooldown + 强制链接）。小米重发语义 = 重新 start（2FA 挑战随新会话重建）。 */
+async function xiaomiResend2fa() {
+  const id = curId(); if (!id) return;
+  const btn = $("btn-pwd-2fa-resend");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api(`accounts/${id}/auth/sms/force-resend`, { method: "POST", body: {} });
+    const consumed = await SmsResendUI.handleResendResponse(r, {
+      btnId: "btn-pwd-2fa-resend",
+      tipId: "pwd-2fa-tip",
+      normalText: "重发验证码",
+      onOk: () => { $("pwd-2fa-code").value = ""; },
+    });
+    if (consumed) return;
+    const msg = r.message || "重发失败，请稍后再试";
+    toast(msg, "err");
+  } catch (e) {
+    toast("重发失败：" + e.message, "err");
+  } finally {
+    const ent = SmsResendUI._timers.get("btn-pwd-2fa-resend");
+    if (!ent && btn) btn.disabled = false;
+  }
 }
 
 /* ---------- 扫码登录（模块自治，模板内联 onclick 调用） ---------- */

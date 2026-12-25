@@ -49,11 +49,14 @@ class TestPlatformRegistration(unittest.TestCase):
     def test_capabilities_data_plane_off(self):
         caps = HONOR_CAPABILITIES.to_dict()
         self.assertTrue(caps["supports_web_login_2fa"])
-        self.assertFalse(caps["supports_curl_import"])
+        # T62.2：cURL 导入保底通道启用（极验环境的稳定路线，对齐华为）
+        self.assertTrue(caps["supports_curl_import"])
+        # T58.3：收藏过滤开（isHwFavorite 实测存在，增补九）
+        self.assertTrue(caps["supports_favorites_filter"])
         for key in ("supports_delete", "supports_qr_login", "supports_burst_expansion",
-                    "supports_metadata_enrich", "supports_favorites_filter",
+                    "supports_metadata_enrich",
                     "supports_live_photo_mov", "supports_gallery_stats"):
-            self.assertFalse(caps[key], f"{key} 应为 False（Phase 1 仅认证）")
+            self.assertFalse(caps[key], f"{key} 应为 False（未实现）")
 
     def test_known_platforms_lists_honor(self):
         platforms = {p["platform"] for p in known_platforms()}
@@ -192,3 +195,79 @@ class _M:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from pathlib import Path as _P
+_UI_DIR = _P(__file__).resolve().parent.parent / "app" / "ui"
+
+
+class TestHonorGalleryFrontend(unittest.TestCase):
+    """T58.5 前端图库授权交互（静态断言 + 渲染契约）。"""
+
+    def setUp(self):
+        self.src = (_UI_DIR / "js" / "platform-honor.js").read_text(encoding="utf-8")
+
+    def test_gallery_third_step_ui_present(self):
+        # 登录第三步 UI：短信输入框 + 完成授权 + 重发按钮
+        self.assertIn("honor-gallery-area", self.src)
+        self.assertIn("honor-gallery-code", self.src)
+        self.assertIn("完成授权", self.src)
+        self.assertIn("重发短信", self.src)
+
+    def test_gallery_step_handler_wired(self):
+        # 登录成功响应衔接第三步（gallery_step 字段消费）
+        self.assertIn("honorHandleGalleryStep", self.src)
+        self.assertIn("gallery_step", self.src)
+
+    def test_gallery_submit_api_path(self):
+        # 提交走 auth/gallery/sms 端点
+        self.assertIn("auth/gallery/sms", self.src)
+        self.assertIn("auth/gallery/resend", self.src)
+        self.assertIn("auth/gallery/status", self.src)
+
+    def test_gallery_badge_three_states(self):
+        # 徽章三态渲染
+        self.assertIn("honorRenderGalleryBadge", self.src)
+        for state in ("authorized", "pending", "expired", "none"):
+            self.assertTrue(f"{state}" in self.src, f"徽章态 {state} 缺失")
+        self.assertIn("图库已授权", self.src)
+        self.assertIn("图库待授权", self.src)
+        self.assertIn("图库授权已失效", self.src)
+
+    def test_six_digit_validation(self):
+        # 6 位数字校验在前端
+        self.assertIn("/^\\d{6}$/", self.src)
+
+    def test_backend_routes_present(self):
+        # 后端路由三件套（server.py 静态断言）
+        server_src = (_UI_DIR.parent / "server" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("auth/gallery/sms", server_src)
+        self.assertIn("auth/gallery/resend", server_src)
+        self.assertIn("auth/gallery/status", server_src)
+
+    def test_resend_feedback_three_states(self):
+        """T63.4 → T64.6：三态语义迁移到共享 SmsResendUI（platform.js）。
+
+        荣耀文件断言接线；toast 文案/倒计时由共享层实现（见 test_sms_resend_ui）。
+        """
+        self.assertIn('id="btn-honor-resend"', self.src)
+        # 共享层接线（handleResendResponse 消费三态 + normalText 恢复文案）
+        self.assertIn("SmsResendUI.handleResendResponse", self.src)
+        self.assertIn('normalText: "重发短信"', self.src)
+        self.assertIn("SmsResendUI.startCountdown", self.src)
+        # 失败兜底仍在平台文件
+        self.assertIn('toast(msg, "err")', self.src)
+
+    def test_wizard_cred_fields_use_field_wrapper(self):
+        """T61.1：凭据两字段各用 div.field 包裹，避免 label inline 导致「密码」错位。"""
+        # 两个 field 包裹 + 独立 label/input
+        self.assertIn('<div class="field"><label>荣耀账号（手机号）</label>', self.src)
+        self.assertIn('<div class="field"><label>密码</label>', self.src)
+        self.assertIn('id="w-honor-user"', self.src)
+        self.assertIn('id="w-honor-pass"', self.src)
+        # 旧的错位写法（label 内嵌 input）不应再出现
+        self.assertNotIn('placeholder="手机号" autocomplete="off"></label>', self.src)
+        # label 与 input 之间不再直接连排（field 包裹后 label 独立成行）
+        import re
+        inline_label = re.search(r'<label>[^<]*(手机号|密码)\s*\n\s*<input', self.src)
+        self.assertIsNone(inline_label, "凭据字段不应为 label 内嵌 input 的 inline 结构")

@@ -1,0 +1,79 @@
+diff --git a/cli.py b/cli.py
+index d04f07b..3ed6726 100644
+--- a/cli.py
++++ b/cli.py
+@@ -291,12 +291,6 @@ def build_parser() -> argparse.ArgumentParser:
+         default=env_int("HWCLOUD_KEEPALIVE_INTERVAL", 60) or 60,
+         help="Session heartbeatCheck interval in seconds when running in daemon mode",
+     )
+-    parser.add_argument(
+-        "--no-run-on-startup",
+-        action="store_true",
+-        default=not env_bool("HWCLOUD_RUN_ON_STARTUP", True),
+-        help="In daemon mode, wait for the first cron/interval tick instead of syncing immediately",
+-    )
+     parser.add_argument(
+         "--full-scan-interval-hours",
+         type=float,
+@@ -376,7 +370,6 @@ def args_to_config(ns: argparse.Namespace) -> SyncConfig:
+         cron=ns.cron,
+         watch_interval=ns.watch_with_interval,
+         keepalive_interval=max(10, int(ns.keepalive_interval)),
+-        run_on_startup=not bool(ns.no_run_on_startup),
+         full_scan_interval_hours=full_scan,
+         webhook_url=ns.webhook_url,
+         telegram_chat_id=ns.telegram_chat_id,
+diff --git a/daemon.py b/daemon.py
+index 8b4478f..eb59005 100644
+--- a/daemon.py
++++ b/daemon.py
+@@ -228,7 +228,6 @@ class SyncDaemon:
+             self._auth_ready_event.set()
+             self.notifier.reset_auth_cooldown()
+             self.write_health()
+-            self._immediate_sync_event.set()
+             logger.info("Silent auto-relogin succeeded; session restored.")
+             return True
+         except InvalidCredentialsError as exc:
+@@ -283,9 +282,6 @@ class SyncDaemon:
+             ):
+                 if await asyncio.to_thread(self.authenticator.persist_cookie_jar_if_changed):
+                     logger.info("CAS cookie jar rotated at runtime; persisted to disk.")
+-            if not was_valid and reloaded:
+-                # Credentials just recovered while running: kick off a sync promptly.
+-                self._immediate_sync_event.set()
+             return True
+         except AuthExpiredError as exc:
+             if await self._try_silent_auto_relogin():
+@@ -399,14 +395,15 @@ class SyncDaemon:
+             self._immediate_sync_event.set()
+ 
+     async def scheduler_loop(self) -> None:
+-        """Wait for valid auth and execute syncs on startup + cron/watch schedule."""
++        """Wait for valid auth and execute syncs on cron/watch schedule only.
++
++        Patch 0013: startup sync removed. Syncs run only on cron/watch
++        schedule or explicit request_immediate_sync().
++        """
+         await self._auth_ready_event.wait()
+         if self._stop_event.is_set():
+             return
+ 
+-        if self.config.run_on_startup:
+-            await self.execute_sync_once(mode="startup")
+-
+         while not self._stop_event.is_set():
+             if not self._auth_valid:
+                 await self._auth_ready_event.wait()
+diff --git a/models.py b/models.py
+index 2e13128..11bb69b 100644
+--- a/models.py
++++ b/models.py
+@@ -190,7 +190,6 @@ class SyncConfig:
+     cron: str | None = None
+     watch_interval: int | None = None
+     keepalive_interval: int = 60
+-    run_on_startup: bool = True
+     full_scan_interval_hours: float | None = 168.0
+     webhook_url: str | None = None
+     telegram_chat_id: str | None = None

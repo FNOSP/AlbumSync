@@ -452,3 +452,187 @@ T57 现有代码修正方向：
 1. **TGT 免密续期 6 小时长效成立**：30 分钟周期 daemon 式续期可无限维持门户会话（TGT 本身长效 + sid 到 2028 年，实际寿命远超 6h）。
 2. **零风控**：urllib 纯代码流量在续期链路上不被指纹路由拦截（与登录链路的风控差异再次证实——风控只在账密登录入口）。
 3. T57.8b 续期方案的最后一项可行性验证完成，实现路线全部就绪（见增补七 §4）。
+
+---
+
+# 增补九（2026-12-19 凌晨）：R-001 数据面缺失功能点最小化验证 ✅
+
+> 需求背景：requirements.md R-001（荣耀相册同步·数据面）风险前置验证——图库授权独立性与数据面 API 在「全新会话」下的可复现性。
+
+## 1. 验证结论总表
+
+| # | 缺失功能点 | 验证结果 |
+|---|---|---|
+| ① | 图库授权是否随门户会话携带 | **❌ 不携带**——全新门户会话（账密重登）下 queryAlbum 403/40014「User Need two factor authentication」，图库授权为**独立会话域**（与增补七 urllib 实测互证） |
+| ② | 二次授权弹窗可编程触达 | ✅ 点图库入口 → 「身份验证」弹窗（134******56 + 获取验证码 + 确认按钮，DOM 全自动化可达） |
+| ③ | 短信验证码触发链 | ✅ GET `/portal/authorization/getSmsCode` → `{code:0,data:true}` + 60s 倒计时（用户实测收码 415390） |
+| ④ | 授权后数据面全链路 | ✅ queryAlbum(200 相册「测试1」) → queryFileInfo(200 1张照片) → queryFileDetail(200 3072x4096 原图路径) → fileproxy 下载 1.44MB JPEG |
+| ⑤ | **fileproxy 真实域名** | **⚠️ 关键修正**：实测为 `fileproxy-drcn.cloud.honor.com`（cloud.honor.com 子域），**非**增补六记录的 `fileproxy-drcn.hihonor.com`（该域代理 502 且 DNS 不可达）。hihonor 域记录系当时笔误/域已更换，**T58 实现必须用 cloud.honor.com 子域** |
+
+## 2. 短信验证码接口形态（T58 gallery_auth 模块直接可用）
+
+- 触发：GET `/portal/authorization/getSmsCode`（Csrftoken 头）→ `{code:0,data:true}`
+- 输入框：placeholder「短信验证码」→「确认」按钮提交
+- 成功判据：弹窗消失 + 路由跳 `album/timePhoto` + queryAlbum 200
+
+## 3. 图库授权会话观察
+
+- 授权后未观察到独立 gallery cookie——授权态可能挂在 agw-cookie/服务端会话上（T58 需在续期场景下实测授权存活性：`renew_session` 重建门户会话后 queryAlbum 是否仍 403）
+- 本轮 T+0 基线：2026-12-19 00:02 授权成功；下次会话可实测 T+6h/24h 授权存活
+
+## 4. T58 实现定案输入
+
+1. **数据面 API 形态全部确认可编程复现**（授权态下）：列表→详情→下载三段全通
+2. **fileproxy 域名修正**为 `fileproxy-drcn.cloud.honor.com`
+3. 图库二次授权 = 登录验证码同款交互模式（应用内展示+用户输码），getSmsCode/确认 两个接口已摸清
+4. 下载无需 Csrftoken 也可（img 标签同源 cookie 即载）——但保险起见 T58 沿用增补六的 fileName+credentials 形态
+
+## 5. 增补九续：数据面深度验证（分页/时间线/统计/虚拟相册，00:06）
+
+| # | 验证点 | 结果 |
+|---|---|---|
+| ⑥ | queryFileInfo 分页语义 | `count`=每页数，`currentNum`=偏移（0 起步），`hasNext` 翻页信号；count=1 时 p1 返 1 项 hasNext=false（总量 1 相册内）→ **分页字段语义与华为一致** |
+| ⑦ | queryAlbum 相册全集 | 仅返回**实体相册**（测试1）；「所有照片/最近删除」等不出现——是虚拟相册 |
+| ⑦b | dateInfo 时间线 | `{date, photoNum, videoNum}` 日期分组——**增量同步的天然入口**：遍历日期 → 按日拉文件 |
+| ⑧ | 按日期查文件 | `queryFileInfo?date=2026-12-14`（无 albumId）→ 200 返 2 项（相册外照片也含）✅ 可用 |
+| ⑧b | statInfo 形态破解 | POST body 为**空数组 `[]`**（非对象）→ 200 `{photoNum,videoNum,photoFavNum,videoFavNum,currentTime}`——增补六 20018 谜题破解 |
+| ⑨ | 虚拟相册 ID | **`default-album-1` = 所有照片**（第 2 张照片归属它，不在实体相册内）；`default-album-200--xxx` 为用户相册；`lpath=/Pictures/<名>` |
+| ⑩ | 文件级元数据 | item 含 `datetaken`（拍摄时间 ms）、`currentTime`（服务端当前 ms——**增量锚点候选**）、`isHwFavorite/isHwBurst`（收藏/连拍标记）、`albumId`（每文件自带归属）、`cloudPath`（2_ 缩略） |
+| ⑪ | albumId=default-album-1 直查 | 返 1 项（与相册查重叠照片不同）——「所有照片」与实体相册是**平级查询维度**，T58 同步入口建议用 date 遍历（含未归相册照片） |
+| ⑫ | 回收站 type=4 | 20002（需带专属参数，形态未明）——首版不做（与华为侧策略一致） |
+
+## 6. T58 增量同步设计输入（数据面定案）
+
+1. **同步遍历策略**：`dateInfo` 拿日期分组 → 逐日 `queryFileInfo?date=` 拉全量（含相册外照片）→ 每文件 `queryFileDetail` 拿 `1_` 原图 → fileproxy（`fileproxy-drcn.cloud.honor.com`）下载
+2. **去重键**：`uniqueId`（跨相册稳定）；本地已存在判重用 displayName+size 或 hash（详情返回）
+3. **增量锚点**：`statInfo []` 的 `currentTime`（服务端 ms）或文件级 `datetaken` 起始过滤——T58 实现时择一实测
+4. **收藏标记**：isHwFavorite 字段可直接映射（capabilities.supports_favorites_filter 可开）
+
+---
+
+# 增补十（2026-12-20 下午）：图库授权「确认」按钮真实接口抓包 ✅✅
+
+> 背景：T62.3 走到短信码前后用户实测输码失败（"验证码未生效"）。排查确认 `submit_gallery_code`
+> 是假实现——code 从未提交给荣耀，只挂内存后空探 queryAlbum → 永远 403/40014。SPIKE 增补九
+> 当时是用户在浏览器网页手动点「确认」完成的，未抓到确认接口。本轮 Playwright 真实浏览器
+> 全程抓包，补齐缺失的接口规格。
+
+## 1. 抓包方法（可复现）
+
+- Playwright 真实 Chrome 登录 `cloud.honor.com`（信任路由，账密直登零验证码）
+- 导航至 `https://cloud.honor.com/album/timePhoto?langCode=zh-cn` → 弹「身份验证」对话框
+  （134******56 + 获取验证码 + 确认按钮，DOM 可达）
+- `page.on('request'/'response')` 注册监听 → 点「获取验证码」→ 用户输入短信码 → 点「确认」
+- 从 170 条抓包记录中精筛 `smsCodeCheck` 得到确认接口
+
+## 2. 真实确认接口（T63.2 实现依据）— headers 已 100% 实测
+
+**抓包方式**：清 cookie 重新登录（账密直登零验证码）→ 进图库弹窗 → **直接填错误码 `000000` 点确认**
+（不点「获取验证码」，故不触发新短信、严守 5 分钟间隔）→ `page.on('request')` 抓 `req.headers()` 完整原文。
+错误码响应「验证码不存在或已过期」，弹窗保留，确认请求真实发出。
+
+```
+POST https://cloud.honor.com/portal/authorization/smsCodeCheck
+Body: {"smsCode":"<6位短信码>"}
+
+实测完整 headers（浏览器原文，键名保留原样）：
+  sec-ch-ua-platform: "Windows"
+  csrftoken: <hc_CSRF_Token 值>            # 注意小写 c；header 名大小写不敏感，urllib 可用 Csrftoken
+  referer: https://cloud.honor.com/home?langCode=zh-cn
+  device-type: 1                            # ⚠️ 不是 "portal"！见下方差异
+  sec-ch-ua: "Google Chrome";v="159", ...
+  sec-ch-ua-mobile: ?0
+  x-push-uuid: <32位UUID>                   # ⚠️ 新增项，JS 运行时生成（DOM 中无，推送设备标识）
+  user-agent: Mozilla/5.0 ... Chrome/159.0.0.0 Safari/537.36
+  accept: application/json, text/plain, */*
+  content-type: application/json
+
+成功响应: {"code":0,"desc":"success","data":true}
+错误码响应: {"code":<非0>,"desc":"验证码不存在或已过期",...}（弹窗保留）
+```
+
+### ⚠️ 与现有 `trigger_gallery_sms` 实现的差异（T63.2 必须注意）
+
+| Header | 现有触发接口用的 | 确认接口实测 | 结论 |
+|--------|----------------|-------------|------|
+| csrftoken | `Csrftoken` | `csrftoken`（小写） | header 名大小写不敏感，urllib 无需改 |
+| device-type | `portal` | **`1`** | **不同值**——实现 smsCodeCheck 时用 `1`；是否影响 getSmsCode 待验证（当前 getSmsCode 用 portal 实测可用，先不动） |
+| x-push-uuid | 无 | **UUID（运行时生成）** | 新增项，来源未定；urllib 侧可尝试省略，若被拒再补（生成规则待查，可能是随机推送 ID） |
+| referer | `/home` | `/home?langCode=zh-cn` | 差异无关紧要 |
+| accept | `application/json` | `application/json, text/plain, */*` | 宽泛值，非必需 |
+
+- **保守实现建议**：T63.2 先用 `trigger_gallery_sms` 同款 headers + `Device-Type: 1` + `content-type: application/json`
+  调 smsCodeCheck，本地实测（用真验证码）确认是否需 `x-push-uuid`。若被拒，再补该 header（随机 UUID 或复用门户会话里已有的推送 ID）。
+- 触发短信接口（已知）：`GET /portal/authorization/getSmsCode` → `{code:0,data:true}`
+- 确认接口（本轮新增）：`POST /portal/authorization/smsCodeCheck` → `{code:0,data:true}`
+- 确认成功后：弹窗消失 → 路由跳 `album/timePhoto` → `queryAlbum`/`dateInfo`/`statInfo` 全 200
+  （首轮实测抓到 dateInfo 200 返回 2026-12-14 分组、statInfo `[]` 返回 photoNum=2）
+
+## 3. 对 T63 的实现定案
+
+- `submit_gallery_code` 必须真实 POST `smsCodeCheck`，再 queryAlbum 轻探验收；
+  失败按 `code`/`desc` 区分「验证码错误」「已过期」「网络异常」
+- 验证码只走请求体，**绝不落盘**（T63.2 测试须断言）
+- 短信触发冷却 5 分钟（`cooldown_remaining_sec`），复用 pending `created_at`（T63.3）
+
+---
+
+# 增补十一（2026-12-22 晚）：getSmsCode 40035 wrong phoneNumber 根因实证 ✅
+
+> 背景：账密登录链路打通后（指纹直登，账密提交通过、门户会话落地、心跳 200），
+> 图库第三步 `trigger_gallery_sms` 被服务端拒绝：`code=40035, desc="wrong phoneNumber: {0}"`。
+> 报错模板占位符 `{0}` 未被填充 = 服务端无法把请求关联到账号手机号。
+
+## 1. 排除项（同一会话 A/B 实证）
+
+- 门户会话有效：heartBeatCheck 200 `{code:0}`；`/portal/user/info` 200 返回
+  `mobileNumber=134******56`、`userId=8550086500231690586`；queryAlbum 403/40014（未授权，正常态）。
+- 会话被注入真实 Chrome 后进图库：弹「身份验证」窗（134******56），点「获取验证码」
+  → `{code:0,data:true}` + 60s 倒计时 → **短信真实到达**。
+
+## 2. 根因（同会话同 cookie，仅 headers 差异）
+
+| Header | urllib 旧值（40035） | 真实浏览器（成功） |
+|---|---|---|
+| `Device-Type` | `portal` | **`1`** |
+| `X-Push-Uuid` | 无 | **随机 UUID** |
+| `Referer` | `/home` | `/home?langCode=zh-cn` |
+| csrftoken / cookie | 相同 | 相同 |
+
+结论：**服务端已收紧 getSmsCode 校验**——`Device-Type: portal` + 无 `X-Push-Uuid`
+→ 无法关联手机号 → 40035。增补九"getSmsCode 用 portal 实测可用"已过时（当时服务端未收紧）。
+
+## 3. 修复定案（T66.9 / gallery_auth.py trigger_gallery_sms）
+
+- `Device-Type: 1`、`X-Push-Uuid: <uuid4>`、`Referer: …/home?langCode=zh-cn`、
+  `Accept: application/json, text/plain, */*`
+- smsCodeCheck（提交侧）此前已是 `Device-Type: 1` + `X-Push-Uuid` 形态，无需改动
+
+---
+
+# 增补十二（2026-12-25）：指纹直登落地 + 40035 第二根因（home 激活）✅✅
+
+## 1. 设备指纹直登闭环（T66.9）
+
+- `web_login` 直登链上线：有 `_fingerprint_getter` → CAS 会话 → hwmeta 提交
+  remoteLogin → complete_login → 门户会话落盘。**全程不取图片验证码、不落
+  pending、不抛挑战**。实测 `POST /auth/login` 一次返回 `status:ok`。
+- UI 图片验证码区块移除（platform-honor.js），登录方式改「设备指纹直登」。
+- 极验路径：invalidate → 重采 → 重试一次 → 仍极验 → 引导 cURL（老语义）。
+
+## 2. 40035 第二根因：home 激活（同 headers 下 A/B 实证）
+
+| 步骤 | 结果 |
+|---|---|
+| 新会话直接 GET getSmsCode（Device-Type=1 + X-Push-Uuid + sec-ch-ua 全家） | 40035 wrong phoneNumber |
+| 同会话先 GET /home?langCode=zh-cn 再 GET getSmsCode | **`{"code":0,"desc":"success"}`** |
+
+结论：服务端需一次 `/home` 访问把 JSESSIONID 与账号手机号在网关侧绑定；
+真实浏览器路径天然含此步（登录落 home 页），urllib 链路必须显式补齐。
+已在 `trigger_gallery_sms` 前置 home 重放（失败容错，不阻断）。
+
+## 3. 全链路实测（2026-12-25 16:44-16:47）
+
+指纹直登 ok → getSmsCode `{code:0}` → 短信送达（用户回传 949355）→
+smsCodeCheck 接受 → queryAlbum 200 → 授权标记落盘。**账密登录到图库授权
+零图片码、零二维码、零人工输图**，仅保留最后一步短信验证码。
