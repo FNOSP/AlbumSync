@@ -1368,7 +1368,8 @@ class SchedulerManager:
             directory = self._backup_dir(cfg["settings"])
             try:
                 directory.mkdir(parents=True, exist_ok=True)
-                os.chmod(directory, 0o700)
+                from fs_perms import secure_dir
+                secure_dir(directory)
             except OSError as exc:
                 return {"status": "error", "message": f"备份目录不可用: {directory}（{exc}）"}
 
@@ -1514,10 +1515,8 @@ class SchedulerManager:
             return
         acc_dir = self.pkgvar / "accounts" / acc_id
         acc_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(acc_dir, 0o700)
-        except OSError:
-            pass
+        from fs_perms import secure_dir
+        secure_dir(acc_dir)
         for name, data in sessions.items():
             target = acc_dir / name
             try:

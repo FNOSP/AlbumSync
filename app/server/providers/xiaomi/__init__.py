@@ -98,7 +98,8 @@ class XiaomiSessionStore:
             payload.update(extra)  # 调用方显式指定优先（含显式清除）
         tmp = auth_file.with_suffix(auth_file.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(tmp, 0o600)  # T28.1：凭据文件权限收紧（对齐华为 auth.json）
+        from fs_perms import secure_file
+        secure_file(tmp)  # T28.1：凭据文件权限收紧（Windows 降级见 fs_perms）
         tmp.replace(auth_file)
 
     def save_longterm(self, longterm: dict[str, Any]) -> None:

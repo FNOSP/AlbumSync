@@ -118,11 +118,20 @@ class EnvelopeTest(unittest.TestCase):
 
 class KeyFileTest(unittest.TestCase):
     def test_create_then_reuse(self) -> None:
+        import fs_perms
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "secret.key"
             first = cb.load_or_create_key(path)
             self.assertEqual(len(first), 32)
-            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+            # 平台分流断言（fs_perms）：Linux 验 0600；Windows（NTFS 无 POSIX
+            # 位）验可读写——开发环境 Windows / 生产 Linux 的显式区分。
+            mode = fs_perms.perms_of(path)
+            if mode is not None:
+                self.assertEqual(oct(mode), "0o600")
+            else:
+                self.assertTrue(os.access(path, os.R_OK | os.W_OK),
+                                "Windows 上密钥文件必须可读写")
+            self.assertTrue(fs_perms.assert_secure_file(path))
             self.assertEqual(cb.load_or_create_key(path), first)
 
     def test_corrupt_key_file_rejected(self) -> None:

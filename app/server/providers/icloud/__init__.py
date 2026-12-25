@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from fs_perms import secure_file as fs_secure_file
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -43,14 +44,14 @@ class ICloudSessionStore:
             pass
         tmp = self.auth_file.with_suffix(self.auth_file.suffix + ".tmp")
         tmp.write_text(payload, encoding="utf-8")
-        os.chmod(tmp, 0o600)
+        fs_secure_file(tmp)
         tmp.replace(self.auth_file)
 
     def save_cookies(self, cookies: Any) -> None:
         self.cookie_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.cookie_file.with_suffix(self.cookie_file.suffix + ".tmp")
         cookies.save(str(tmp), ignore_discard=True, ignore_expires=True)
-        os.chmod(tmp, 0o600)
+        fs_secure_file(tmp)
         try:
             if self.cookie_file.read_bytes() == tmp.read_bytes():
                 tmp.unlink(missing_ok=True)
@@ -86,7 +87,7 @@ class ICloudSessionStore:
         self.pending_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.pending_file.with_suffix(self.pending_file.suffix + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(tmp, 0o600)
+        fs_secure_file(tmp)
         tmp.replace(self.pending_file)
 
     def load_pending(self, ttl: float = PENDING_TTL_SEC) -> dict[str, Any] | None:

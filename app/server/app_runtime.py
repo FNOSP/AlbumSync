@@ -769,10 +769,8 @@ class AppConfig:
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         os.replace(tmp, self.path)
-        try:
-            os.chmod(self.path, 0o600)  # 含账号密码，限制访问
-        except OSError:
-            pass
+        from fs_perms import secure_file
+        secure_file(self.path)  # 含账号密码，限制访问（Windows 降级见 fs_perms）
 
     def migrate_encrypt_passwords(self) -> int:
         """v2 明文密码 → v3 密文信封（幂等）。返回本次迁移的账号数。"""
@@ -789,7 +787,8 @@ class AppConfig:
         backup_path = self.path.with_name("config.json.bak-pre-encrypt")
         try:
             shutil.copy2(self.path, backup_path)
-            os.chmod(backup_path, 0o600)
+            from fs_perms import secure_file
+            secure_file(backup_path)
         except OSError as exc:
             logger.warning("明文密码迁移：备份 config.json 失败（继续执行）: %s", exc)
         cfg = self.load()

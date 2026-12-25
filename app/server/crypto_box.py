@@ -227,10 +227,8 @@ def load_or_create_key(path) -> bytes:
         finally:
             os.close(fd)
         os.replace(tmp, path)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        from fs_perms import secure_file
+        secure_file(path)  # Windows 无 POSIX 位 → 可读写降级（fs_perms）
         return key
 
 
