@@ -111,6 +111,28 @@ class HonorPortalSession:
         cached = getattr(self, "_opener_cache", None)
         if cached is not None:
             return cached
+        cached = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cookie_jar)
+        )
+        self._opener_cache = cached
+        return cached
+
+    @_opener.setter
+    def _opener(self, value: Any) -> None:
+        self._opener_cache = value
+        self._jar_cache = None  # mock opener 注入后 jar 源失效，防两源分叉
+
+    @property
+    def cookie_jar(self) -> http.cookiejar.CookieJar:
+        """T73.1：门户域 cookie jar 访问器（懒构造并缓存，与 _opener 同源）。
+
+        用途：图库发码前清 JSESSIONID（重建网关手机号绑定，40035 修复）；
+        测试注入 mock opener 后仍可经本属性读 jar（_opener setter 清 jar
+        缓存，防两源分叉）。
+        """
+        jar = getattr(self, "_jar_cache", None)
+        if jar is not None:
+            return jar
         from providers.honor import cas_client as _hc
         jar = http.cookiejar.CookieJar()
         portal_host = _host_of(_hc.PORTAL_BASE)
@@ -127,15 +149,14 @@ class HonorPortalSession:
                 secure=cookie_secure, expires=None, discard=True,
                 comment=None, comment_url=None, rest={}, rfc2109=False,
             ))
-        cached = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(jar)
-        )
-        self._opener_cache = cached
-        return cached
+        self._jar_cache = jar
+        return jar
 
-    @_opener.setter
-    def _opener(self, value: Any) -> None:
-        self._opener_cache = value
+    @cookie_jar.setter
+    def cookie_jar(self, value: Any) -> None:
+        """jar 注入（测试用）：同步清 opener 缓存，保持两源一致。"""
+        self._jar_cache = value
+        self._opener_cache = None
 
 
 def _exchange_code_for_session(sess: HonorCasSession, callback_url: str) -> None:

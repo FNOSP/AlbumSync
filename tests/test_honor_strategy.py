@@ -874,8 +874,12 @@ class TestGalleryAuthOrchestration(unittest.TestCase):
         self.assertEqual(calls["n"], 1)  # 第二次未发 getSmsCode
 
     def test_sms_cooldown_boundary_299_301(self):
-        """边界：299s 拦（返 1s），301s 放（重新触发）。"""
+        """边界：guard 记录 299s 拦（返 1s），301s 放（重新触发）。
+
+        T72.1：冷却起点 = guard 落盘（真实发码成功），pending created_at 不再
+        参与判定。"""
         import io as _io
+        from providers import sms_guard
         strat, sess = self._mock_session(gallery_ok=False)
         calls = {"n": 0}
 
@@ -887,12 +891,14 @@ class TestGalleryAuthOrchestration(unittest.TestCase):
                 b'{"code":40014,"desc":"User Need two factor authentication"}'))
 
         sess._opener.open.side_effect = mixed_open
-        path = strat._gallery_pending_path()
+        guard_dir = strat.config_dir
         for ago, expect_triggered in ((299, False), (301, True)):
-            ga_mod.save_gallery_pending(path, "134******00", {})
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            payload["created_at"] = time.time() - ago
-            path.write_text(json.dumps(payload), encoding="utf-8")
+            # 写 guard 落盘记录并回拨（模拟 N 秒前真实发码）
+            sms_guard.record_sms_sent("honor", guard_dir, channel="sms")
+            gpath = guard_dir / sms_guard.SMS_GUARD_FILE
+            data = json.loads(gpath.read_text(encoding="utf-8"))
+            data["honor"]["sent_at"] = time.time() - ago
+            gpath.write_text(json.dumps(data), encoding="utf-8")
             res = strat.ensure_gallery_auth(auto_trigger_sms=True)
             self.assertEqual(bool(res["triggered"]), expect_triggered, f"ago={ago}")
             if expect_triggered:
@@ -1101,3 +1107,37 @@ class TestGalleryAuthOrchestration(unittest.TestCase):
         ga_mod.save_gallery_auth_marker(strat3._gallery_marker_path(),
                                         authorized=False)
         self.assertEqual(strat3.gallery_auth_status()["state"], "expired")
+
+    def test_gallery_status_invalid_when_probe_403_despite_marker(self):
+        """T73.2：磁盘 authorized=True + probe 确定性 403 → state=invalid（去假绿）。"""
+        strat, sess = self._mock_session(gallery_ok=False)
+        ga_mod.save_gallery_auth_marker(strat._gallery_marker_path(),
+                                        authorized=True, masked_phone="134******00")
+        status = strat.gallery_auth_status()
+        self.assertEqual(status["state"], "invalid",
+                         "403 探测下磁盘旧标记不得冒充已授权（假绿）")
+        self.assertIn("重新触发", status.get("message", ""))
+
+    def test_gallery_status_authorized_when_probe_unknown(self):
+        """T73.2：磁盘 authorized=True + probe 网络异常 → 保守保持 authorized。"""
+        strat, sess = self._mock_session(gallery_ok=False)
+        import socket as _socket
+        sess._opener.open.side_effect = urllib.error.URLError(
+            _socket.timeout("t"))
+        ga_mod.save_gallery_auth_marker(strat._gallery_marker_path(),
+                                        authorized=True, masked_phone="134******00")
+        status = strat.gallery_auth_status()
+        self.assertEqual(status["state"], "authorized",
+                         "网络异常不误报失效（保守回退磁盘标记）")
+
+    def test_gallery_status_invalid_then_authorized_flow(self):
+        """T73.2 组合流：403 报 invalid → 重新授权后探测 200 → authorized。"""
+        strat, sess = self._mock_session(gallery_ok=False)
+        ga_mod.save_gallery_auth_marker(strat._gallery_marker_path(),
+                                        authorized=True)
+        self.assertEqual(strat.gallery_auth_status()["state"], "invalid")
+        # 会话恢复授权（探测 200）
+        strat2, _ = self._mock_session(gallery_ok=True)
+        ga_mod.save_gallery_auth_marker(strat2._gallery_marker_path(),
+                                        authorized=True)
+        self.assertEqual(strat2.gallery_auth_status()["state"], "authorized")

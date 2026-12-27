@@ -113,6 +113,10 @@ class TestSmsTriggerAndMarker(unittest.TestCase):
         self.assertIn("-", headers["x-push-uuid"])  # UUID 形态
         self.assertTrue(headers["x-push-uuid"])
         self.assertTrue(headers["referer"].endswith("/home?langCode=zh-cn"))
+        # 2026-12-27 真根因：sec 头组必须携带（缺失 → 40035，NAS 实证）
+        self.assertIn("sec-ch-ua", headers, "getSmsCode 必须带 sec-ch-ua")
+        self.assertIn("sec-ch-ua-platform", headers)
+        self.assertEqual(headers["sec-fetch-site"], "same-origin")
 
     def test_trigger_sms_home_activation_failure_tolerated(self):
         """home 激活失败（网络错）不阻断——老服务端形态 getSmsCode 仍可成功。"""
@@ -318,35 +322,179 @@ class TestPendingSession(unittest.TestCase):
 
 
 class TestSmsCooldown(unittest.TestCase):
-    """T63.3：5 分钟短信冷却（复用 pending created_at）。"""
+    """T72.1（2026-12-26 语义修正）：冷却 = 距上次**真实发码成功**（统一
+    guard 落盘 sms_last_sent.json），pending created_at（挑战创建时间）不再
+    参与判定——「挂起但未发码」不误占冷却。"""
 
     def setUp(self):
-        self.tmp = Path(mkdtemp(prefix="t581cd-"))
+        self.tmp = Path(mkdtemp(prefix="t72cd-"))
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, ignore_errors=True)
         self.pending = self.tmp / ga.GALLERY_PENDING_FILE
+        # pending 目录即 guard 目录（guard 文件与 pending 同目录）
+        from providers import sms_guard
+        self.guard = sms_guard
 
-    def test_no_pending_allows_immediately(self):
+    def _record_guard(self, seconds_ago: float) -> None:
+        """模拟一次真实发码（写 guard 落盘记录）。"""
+        import time as _t
+        self.guard.record_sms_sent("honor", self.tmp, channel="sms")
+        # 回拨 sent_at 模拟指定时间前发码
+        path = self.tmp / self.guard.SMS_GUARD_FILE
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["honor"]["sent_at"] = _t.time() - seconds_ago
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_no_record_allows_immediately(self):
+        """无任何记录（含 pending 存在但未发码）→ 放行。"""
         self.assertEqual(ga.gallery_sms_cooldown_remaining(self.pending), 0)
 
-    def test_boundary_299_blocked_301_allowed(self):
-        now = time.time()
+    def test_pending_created_at_no_longer_occupies_cooldown(self):
+        """T72.1 核心修正：挑战挂起 1 分钟（未发码）→ 放行（旧逻辑误拦）。"""
         ga.save_gallery_pending(self.pending, "134******56", {})
-        self.assertEqual(ga.gallery_sms_cooldown_remaining(self.pending, now=now), 300)
-        self.assertEqual(
-            ga.gallery_sms_cooldown_remaining(self.pending, now=now + 299), 1)
-        self.assertEqual(
-            ga.gallery_sms_cooldown_remaining(self.pending, now=now + 301), 0)
+        self.assertEqual(ga.gallery_sms_cooldown_remaining(self.pending), 0,
+                         "挂起未发码不得占冷却（语义：触发成功才计时）")
 
-    def test_corrupt_pending_does_not_block(self):
+    def test_guard_record_blocks(self):
+        """真实发码 1 分钟前 → 拦（剩余 ~240 秒）。"""
+        self._record_guard(60)
+        remaining = ga.gallery_sms_cooldown_remaining(self.pending)
+        self.assertGreaterEqual(remaining, 235)
+        self.assertLessEqual(remaining, 245)
+
+    def test_guard_expired_allows(self):
+        """记录超 5 分钟 → 放行。"""
+        self._record_guard(301)
+        self.assertEqual(ga.gallery_sms_cooldown_remaining(self.pending), 0)
+
+    def test_pending_corrupt_does_not_affect(self):
+        """pending 损坏/缺失不影响判定（guard 为唯一事实源）。"""
         self.pending.write_text("{broken", encoding="utf-8")
-        self.assertEqual(ga.gallery_sms_cooldown_remaining(self.pending), 0)
+        self._record_guard(60)
+        self.assertGreater(ga.gallery_sms_cooldown_remaining(self.pending), 0)
+        self.assertEqual(ga.gallery_sms_cooldown_remaining(
+            self.tmp / "no-such-dir" / "pending.json"), 0)
 
-    def test_cooldown_reads_created_at_without_ttl(self):
-        """check_ttl=False：冷却只读 created_at，不因 pending 业务校验被跳过。"""
-        ga.save_gallery_pending(self.pending, "134******56", {})
-        payload = json.loads(self.pending.read_text(encoding="utf-8"))
-        payload["created_at"] = time.time() - 240
-        self.pending.write_text(json.dumps(payload), encoding="utf-8")
-        self.assertEqual(ga.gallery_sms_cooldown_remaining(self.pending), 60)
+
+class TestClearJsessionidBeforeSms(unittest.TestCase):
+    """T73.1（2026-12-26 40035 第四根因）：发码前清旧 JSESSIONID。
+
+    网关只在「被迫发新 JSESSIONID 的会话」里重放 home 才建立手机号绑定；
+    jar 带旧 JSESSIONID → 网关沿用旧会话 → 绑定不发生 → 40035。
+    """
+
+    def _mk_jar_session(self, with_jsessionid: bool):
+        """构造带真实 cookie jar 的会话（含 mock opener 记录请求头）。"""
+        import http.cookiejar as _cj
+        from providers.honor.portal_session import HonorPortalSession
+        jar = _cj.CookieJar()
+        host = "cloud.honor.com"
+        cookies = {"hc_CSRF_Token": "csrf-x"}
+        if with_jsessionid:
+            cookies["JSESSIONID"] = "OLD-SESSION-123"
+        for name, value in cookies.items():
+            jar.set_cookie(_cj.Cookie(
+                version=0, name=name, value=value,
+                port=None, port_specified=False,
+                domain=host, domain_specified=False,
+                domain_initial_dot=False,
+                path="/", path_specified=True,
+                secure=True, expires=None, discard=True,
+                comment=None, comment_url=None, rest={}, rfc2109=False,
+            ))
+        sess = HonorPortalSession(
+            cookies=cookies, csrf_token="csrf-x")
+        sess.cookie_jar = jar  # 注入 jar（opener 缓存同被清空）
+
+        captured = {"sms_cookie": "", "home_urls": []}
+        opener = MagicMock()
+
+        def _open(req, timeout=30):  # noqa: ANN001
+            url = getattr(req, "full_url", "")
+            if "getSmsCode" in url:
+                captured["sms_cookie"] = req.get_header("Cookie") or ""
+            if "/home" in url:
+                captured["home_urls"].append(url)
+            return _FakeResponse(200, b'{"code":0,"desc":"success","data":true}')
+
+        opener.open.side_effect = _open
+        sess._opener = opener  # mock opener（jar 缓存同步清空）
+        # 重新注入 jar（_opener setter 清了缓存；MockJar 不参与请求）
+        sess._jar_cache = jar
+        return sess, captured
+
+    def test_old_jsessionid_cleared_before_sms(self):
+        """①带旧 JSESSIONID 的 jar → getSmsCode 请求 Cookie 不含旧值。"""
+        sess, captured = self._mk_jar_session(with_jsessionid=True)
+        res = ga.trigger_gallery_sms(sess)
+        self.assertTrue(res["ok"])
+        self.assertNotIn(
+            "OLD-SESSION-123", captured["sms_cookie"],
+            "发码请求头不得携带旧 JSESSIONID（40035 第四根因）")
+
+    def test_no_jsessionid_still_works(self):
+        """②jar 无 JSESSIONID → 正常直发零异常。"""
+        sess, captured = self._mk_jar_session(with_jsessionid=False)
+        res = ga.trigger_gallery_sms(sess)
+        self.assertTrue(res["ok"])
+        self.assertTrue(captured["home_urls"],
+                        "无 JSESSIONID 仍应重放 home（激活语义不变）")
+
+    def test_clear_cookie_failure_tolerated(self):
+        """③清 cookie 抛异常 → 仍走到 getSmsCode（容错断言）。"""
+
+        class _BrokenJar:
+            def __iter__(self):
+                raise RuntimeError("jar broken")
+
+        def _open(req, timeout=30):  # noqa: ANN001
+            return _FakeResponse(200, b'{"code":0,"desc":"success","data":true}')
+
+        class _S:
+            csrf_token = "tk"
+            cookie_jar = _BrokenJar()
+            _opener = MagicMock()
+
+        _S._opener.open.side_effect = _open
+        res = ga.trigger_gallery_sms(_S())
+        self.assertTrue(res["ok"], "清 cookie 失败不得阻断发码主流程")
+
+    def test_home_replay_after_clear_gets_new_jsessionid(self):
+        """④home 重放后新 JSESSIONID 进入 jar（绑定链路完整性）。"""
+        import http.cookiejar as _cj
+        from providers.honor.portal_session import HonorPortalSession
+        cookies = {"hc_CSRF_Token": "csrf-x", "JSESSIONID": "OLD-1"}
+        sess = HonorPortalSession(cookies=cookies, csrf_token="csrf-x")
+        jar = sess.cookie_jar  # 触发懒构造（含旧 JSESSIONID）
+        opener = MagicMock()
+        opener.open.side_effect = lambda req, timeout=30: _FakeResponse(
+            200, b'{"code":0,"desc":"success","data":true}')
+        # 用带 Set-Cookie 回种的 opener：home 重放时网关发新 JSESSIONID
+        from providers.honor.cas_client import PORTAL_BASE
+
+        def _open_with_setcookie(req, timeout=30):  # noqa: ANN001
+            url = getattr(req, "full_url", "")
+            if "/home" in url:
+                jar.set_cookie(_cj.Cookie(
+                    version=0, name="JSESSIONID", value="NEW-1",
+                    port=None, port_specified=False,
+                    domain="cloud.honor.com", domain_specified=False,
+                    domain_initial_dot=False,
+                    path="/", path_specified=True,
+                    secure=True, expires=None, discard=True,
+                    comment=None, comment_url=None, rest={}, rfc2109=False,
+                ))
+            return _FakeResponse(200, b'{"code":0,"desc":"success","data":true}')
+
+        opener.open.side_effect = _open_with_setcookie
+        sess._opener = opener
+        sess._jar_cache = jar  # 保持同源 jar
+        res = ga.trigger_gallery_sms(sess)
+        self.assertTrue(res["ok"])
+        jar_values = [c.value for c in sess.cookie_jar
+                      if c.name.upper() == "JSESSIONID"]
+        self.assertIn("NEW-1", jar_values, "home 重放后新 JSESSIONID 应入 jar")
+        self.assertNotIn("OLD-1", jar_values, "旧 JSESSIONID 应已被清除")
+        _ = PORTAL_BASE
 
 
 if __name__ == "__main__":

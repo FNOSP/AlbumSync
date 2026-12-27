@@ -25,7 +25,8 @@ from hwcloudpd.models import AuthExpiredError
 GALLERY_PENDING_FILE = "honor_pending_gallery.json"
 GALLERY_AUTH_FILE = "honor_gallery_auth.json"
 GALLERY_PENDING_TTL = 300  # 挂起会话 5 分钟（对齐登录 pending）
-GALLERY_SMS_COOLDOWN = 300  # 两次短信触发最小间隔 5 分钟（防风控，T63.3）
+# T72.1：冷却常量收敛至 sms_guard.SMS_COOLDOWN（300s，统一口径）；
+# 本模块不再自带冷却常量（语义：真实发码成功起算，guard 落盘为准）。
 GALLERY_CHALLENGE_CODE = 40014  # "User Need two factor authentication"
 GALLERY_AUTH_DOMAIN = "User Need two factor authentication"
 
@@ -91,9 +92,25 @@ def trigger_gallery_sms(portal_session: Any) -> dict[str, Any]:
     该访问把 JSESSIONID 与账号手机号关联）；跳过此步 → 40035 wrong
     phoneNumber（新会话首触发必现）。真实浏览器路径天然含此步（登录后
     落 home 页），urllib 链路需显式补齐。
+    2026-12-27 真根因定案（T73.1 修正，NAS 五组 A/B 实证）：40035 的主因
+    是 getSmsCode 缺**浏览器 sec 头组**——服务端以 sec-ch-ua 系列判定
+    「真实浏览器环境」，缺失即无法关联手机号（{0} 占位符不填充）。
+    实证：同会话同 cookie，仅加 sec-ch-ua/sec-ch-ua-platform/sec-fetch-*
+    → code:0 success；不带 → 恒 40035（清不清 JSESSIONID 均如此，此前
+    的 JSESSIONID 假设证伪——home 重放无论何时都不发 Set-Cookie）。
     """
     import uuid
     from providers.honor import cas_client as hc  # 延迟导入避免环
+
+    # 0. 清旧 JSESSIONID（辅助动作，非根因——实证无害，保留以贴近浏览器形态）
+    try:
+        jar = getattr(portal_session, "cookie_jar", None)
+        if jar is not None:
+            for c in list(jar):
+                if c.name.upper() == "JSESSIONID":
+                    jar.clear(c.domain, c.path, c.name)
+    except Exception:  # noqa: BLE001 - 清 cookie 失败不阻断（老形态可能无 jar）
+        pass
 
     # 1. 激活门户网关会话（重放 home；失败容错——个别网关形态无需激活）
     try:
@@ -118,6 +135,15 @@ def trigger_gallery_sms(portal_session: Any) -> dict[str, Any]:
         "Accept": "application/json, text/plain, */*",
         "Referer": hc.PORTAL_BASE + "/home?langCode=zh-cn",
         "X-Push-Uuid": str(uuid.uuid4()),
+        # 2026-12-27 真根因修复：浏览器 sec 头组——服务端以这些头判定
+        # 真实浏览器环境并关联手机号；缺失 → 40035 wrong phoneNumber（NAS
+        # 五组 A/B 实证：加此头组 code:0，不加恒 40035）。
+        "sec-ch-ua": '"Chromium";v="130"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
     })
     try:
         with portal_session._opener.open(req, timeout=30) as resp:
@@ -316,25 +342,18 @@ def save_gallery_pending(path: Path, masked_phone: str,
 
 
 def gallery_sms_cooldown_remaining(path: Path, *, now: float | None = None) -> int:
-    """距上次短信触发的剩余冷却秒数（0 = 可触发）。
+    """距上次**真实发码成功**的剩余冷却秒数（0 = 可触发）。
 
-    T64.2 迁移：优先读统一 guard 记录（sms_last_sent.json，真实发码时间）；
-    向后兼容旧时间点（honor_pending_gallery.json created_at，T63.3 定案）——
-    两者取最大剩余（保守：任一在冷却中都拦）。进程重启后依然有效（均落盘）。
+    T72.1（2026-12-26 语义修正）：冷却起点收敛为统一 guard 落盘记录
+    （sms_last_sent.json，真实发码成功时间，应用全生命周期）——删除旧版
+    pending created_at（挑战创建时间）分支：后者把「检测到挑战并挂起但
+    未发码」也误占冷却，与「触发成功才计时」的定案语义不符。
+    落盘记录跨进程/重启有效（进程外工具读同一文件，冷却互通）。
     """
     from providers import sms_guard
 
-    guard_remaining = sms_guard.cooldown_remaining("honor", path.parent)
-    try:
-        payload = load_gallery_pending(path, check_ttl=False)
-        created = float(payload.get("created_at") or 0)
-    except (HonorGalleryAuthError, TypeError, ValueError):
-        created = 0.0
-    if created <= 0:
-        return guard_remaining
-    elapsed = (time.time() if now is None else now) - created
-    legacy_remaining = max(0, int(GALLERY_SMS_COOLDOWN - elapsed + 0.999))
-    return max(guard_remaining, legacy_remaining)
+    _ = path  # 保留签名兼容（pending 文件不再参与冷却判定）
+    return sms_guard.cooldown_remaining("honor", path.parent)
 
 
 def load_gallery_pending(path: Path, *, check_ttl: bool = True) -> dict[str, Any]:

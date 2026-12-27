@@ -518,6 +518,33 @@ class TestManagerBasics(ManagerTest):
         self.assertIsNone(raw["accounts"][0]["password_enc"])
         self.assertEqual(self._stored_password(acc["id"]), "")
 
+    def test_password_flow_honor_platform(self):
+        """T73.3：荣耀账号面板改密三语义往返（后端平台无关验证）。
+
+        前端此前缺密码编辑入口（credentialPayload 返回 null）；补齐后
+        三语义走与本用例相同的后端链路——改密/掩码保持/清除。
+        """
+        acc = self._create(name="荣耀号", platform="honor",
+                           username="13400005678")
+        # ① 掩码回传 → 保留原密码（面板「留空保持不变」等价路径）
+        r = self.mgr.update_account(acc["id"], {"password": "******"})
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(self._stored_password(acc["id"]), "pw-secret")
+        # ② 改密 → 密文落盘，明文不落盘
+        r = self.mgr.update_account(acc["id"], {"password": "new-honor-pw"})
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(self._stored_password(acc["id"]), "new-honor-pw")
+        raw_cfg = (self.tmp / "config.json").read_text(encoding="utf-8")
+        self.assertNotIn("new-honor-pw", raw_cfg,
+                         "明文密码不得落盘（密文信封）")
+        # ③ 清除 → password_enc 为 None
+        self.mgr.update_account(acc["id"], {"password": "__clear__"})
+        raw = json.loads((self.tmp / "config.json").read_text(encoding="utf-8"))
+        honor_acc = [a for a in raw["accounts"]
+                     if a["id"] == acc["id"]][0]
+        self.assertIsNone(honor_acc["password_enc"])
+        self.assertEqual(self._stored_password(acc["id"]), "")
+
     def test_update_invalid_rejected(self):
         acc = self._create()
         r = self.mgr.update_account(acc["id"], {"cron": "bad"})

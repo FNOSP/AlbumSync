@@ -489,6 +489,10 @@ class HonorAuthStrategy(BaseAuthStrategy):
         徽章必须反映真实状态：会话 401 时旧标记不可信（缺陷 A）——
         有会话文件时先轻探，session_expired 单列 session_expired 态；
         无会话文件/探测网络异常时回退磁盘标记（不误报）。
+        T73.2（2026-12-26）：探测**确定性未授权**（403/40014，非网络异常）
+        时，磁盘旧 authorized 标记同样不可信——徽章不得假绿，改报
+        invalid 态（引导重新触发短信）；unknown（网络异常）分支保持
+        保守回退（不误报失效）。
         """
         marker = ga.load_gallery_auth_marker(self._gallery_marker_path())
         pending_exists = self._gallery_pending_path().exists()
@@ -502,7 +506,12 @@ class HonorAuthStrategy(BaseAuthStrategy):
                 return {"state": "authorized",
                         "authorized_at": (marker or {}).get("authorized_at"),
                         "masked_phone": (marker or {}).get("masked_phone", "")}
-            # 403/40014（未授权）或 unknown（网络异常）：回退磁盘标记形态
+            # T73.2：确定性未授权（403/40014）→ 徽章去假绿，报 invalid
+            if not probe.get("unknown"):
+                return {"state": "invalid",
+                        "masked_phone": (marker or {}).get("masked_phone", ""),
+                        "message": "图库授权已失效，请重新触发短信授权"}
+        # 网络异常（unknown）或无会话文件：回退磁盘标记形态（保守）
         if marker is None:
             return {"state": "pending" if pending_exists else "none"}
         if marker.get("authorized"):

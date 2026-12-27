@@ -163,17 +163,39 @@ class HuaweiAuthStrategy(BaseAuthStrategy):
         self._username = (str(account.get("username") or "").strip() or None)
         self._password = (str(account.get("password") or "") or None)
         self._client = client  # 可选：登录成功后 heartbeat 校验用
+        # T73.5：设备指纹 getter（scheduler 注入；None=未注入走老行为）
+        self._fingerprint_getter: Any = None
 
     # -- 认证器构造 --
 
     def build_authenticator(self, two_fa_code: str | None = None) -> HuaweiCasAuthenticator:
+        # T73.5：hwmeta 注入（T66.6 引擎侧 patch 0012 就位，此处补接线——
+        # 空=老行为；getter 未注入/缓存 miss 时为空串，登录链零变化）
         return HuaweiCasAuthenticator(
             self.auth_manager,
             username=self._username,
             password=self._password,
             two_fa_code=two_fa_code,
             login_timeout_sec=30,
+            hwmeta=self._resolve_hwmeta(),
         )
+
+    def _resolve_hwmeta(self) -> str:
+        """T73.5：取华为 hwmeta（注入的 getter → 缓存命中值；miss 走空）。
+
+        语义与荣耀 _resolve_hwmeta 的差异：**daemon 自动重登链不启动
+        浏览器采集**——本方法只读缓存（get_hwmeta），采集留给手动登录
+        链（web_login 首次登录时显式调 collect，对齐荣耀首登采集模式）。
+        空 hwmeta = 老 remoteLogin 行为（引擎侧 T66.6 之前形态，零回归）。
+        """
+        getter = self._fingerprint_getter
+        if getter is None:
+            return ""
+        try:
+            return str(getter("huawei") or "")
+        except Exception as exc:  # noqa: BLE001 - 指纹读取失败不阻断登录
+            logger.info("huawei hwmeta resolve failed (fallback): %s", exc)
+            return ""
 
     # -- AuthStrategy 协议 --
 
@@ -191,7 +213,10 @@ class HuaweiAuthStrategy(BaseAuthStrategy):
         """账号密码登录（网页触发）。触发 2FA 时抛 TwoFactorRequiredError。
 
         凭据缺失抛 AuthExpiredError（与 vendor 异常族一致，调用方统一捕获）。
+        T73.5：手动登录链在缓存 miss 时主动采集指纹一次（对齐荣耀首登
+        采集模式；组件未就绪/采集失败 → 空 hwmeta 走老行为，不阻断）。
         """
+        self._collect_hwmeta_if_miss()
         authenticator = self.build_authenticator()
         if not authenticator.has_credentials:
             raise AuthExpiredError("请先在「同步设置」中填写华为账号与密码")
@@ -200,6 +225,32 @@ class HuaweiAuthStrategy(BaseAuthStrategy):
             prompt_fn=prompt_fn or (lambda _p: ""),
             output_fn=output_fn or (lambda _s: None),
         )
+
+    def _collect_hwmeta_if_miss(self) -> None:
+        """T73.5：手动登录链首登采集（daemon 链不调用本方法）。
+
+        缓存命中 → 零动作；miss 且 getter 带 collect → 采集一次（幂等，
+        浏览器组件未就绪时抛异常 → 静默 fallback 空 hwmeta）。
+        """
+        getter = self._fingerprint_getter
+        if getter is None:
+            return
+        try:
+            if str(getter("huawei") or ""):
+                return  # 缓存命中，无需采集
+        except Exception:  # noqa: BLE001 - 读失败按 miss 处理
+            pass
+        _collect = getattr(getter, "collect", None)
+        if _collect is None:
+            return
+        try:
+            fresh = str(_collect("huawei") or "")
+            if fresh:
+                logger.info("huawei hwmeta collected on first login (len=%d)",
+                            len(fresh))
+        except Exception as exc:  # noqa: BLE001 - 采集失败不阻断登录
+            logger.info("huawei hwmeta collect unavailable (fallback): %s",
+                        exc)
 
     def submit_challenge(self, code: str, *, prompt_fn: Any = None,
                          output_fn: Any = None) -> Any:

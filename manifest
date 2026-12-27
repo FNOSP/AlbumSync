@@ -1,5 +1,5 @@
 appname                    = AlbumSync
-version                    = 0.5.1
+version                    = 0.5.5
 display_name               = 相册同步
 desc                       = """多云相册备份到飞牛 NAS。支持多账号：同一平台可添加多个账号，各自独立管理相册选择、存储目录、调度与登录态，账号间完全隔离、互不干扰，配置保存按账号热生效。华为云空间支持两种登录：浏览器会话 cURL 导入（免密码）与账号密码登录（短信/邮箱二次验证码在网页提交，信任设备后静默重登）。小米云相册（i.mi.com）支持浏览器 cookie 导入（免密码，不支持自动重登）。iCloud 云相册支持 Apple ID/密码登录、双重认证/两步验证及国际区/中国区。同步能力：按相册/文件类型/时间范围过滤、增量下载、目录结构模板、删除镜像策略、并发与限速、cron 定时同步、dry-run 预览、Webhook 通知。账号密码使用机器密钥加密落盘（config 仅存密文），并支持口令加密的凭据备份导出/导入（.asbak，可在全局设置中配置备份目录）。内置 Web 管理界面（账号管理/状态总览/全局设置/单账号工作区）。华为/小米同步引擎基于上游开源项目 hwcloudpd；iCloud 协议复用随包 vendor 的 icloud_photos_downloader 及其纯 Python 依赖，无需 venv/pip 或 NAS 额外安装。开源地址：https://github.com/tuber0613/hwcloudpd"""
 platform                   = x86
@@ -16,6 +16,11 @@ checkport                  = false
 install_dep_apps           = python311
 disable_authorization_path = false
 changelog                  = """
+- 0.5.5 平台认证修复批次：荣耀图库授权 40035 根因修复（发码前清旧 JSESSIONID 重建网关手机号绑定）；图库授权徽章去假绿（实测 403 优先于磁盘旧标记）；荣耀账号面板补密码编辑入口（留空保持不变/清除，对齐其他三平台）；荣耀 cURL 导入卡挂载（极验环境保底通道）；华为设备指纹注入补完（T66.6 欠账——引擎接口早已就位但策略层从未接线，风控降信任触发 2FA）；华为 2FA 风暴节流（引擎 patch 0014：relogin 退避 wall-clock 持久化，热重载重建实例后仍有效；挂起 2FA 期间不重入静默重登）
+- 0.5.4 一键部署脚本构建（tools/deploy.py），功能无变更
+- 0.5.2 短信冷却语义修正（真实发码成功起算，删荣耀 legacy 挑战时间误占冷却）；发码诊断安全工具 sms_probe（测试脚本强制冷却，与应用共享记录）；测试模式开关 ALBUMSYNC_TEST_MODE（no-login/login-once，禁二次验证含 2FA）
+- 0.5.3 一键部署脚本构建（tools/deploy.py），功能无变更
+- 0.5.2 短信冷却语义修正（真实发码成功起算，删荣耀 legacy 挑战时间误占冷却）；发码诊断安全工具 sms_probe（测试脚本强制冷却，与应用共享记录）；测试模式开关 ALBUMSYNC_TEST_MODE（no-login/login-once，禁二次验证含 2FA）
 - 0.5.1 一键部署脚本构建（tools/deploy.py），功能无变更
 - 0.5.0 移除「启动即同步」：同步仅由 cron/轮询配置驱动 + 手动「立即同步」；服务重启/凭据恢复/静默重登不再自动触发同步（引擎 patch 0013）；移除「启动时立即同步」设置项
 - 0.5.0 移除「启动即同步」：同步仅由 cron/轮询配置驱动 + 手动「立即同步」；服务重启/凭据恢复/静默重登不再自动触发同步（引擎 patch 0013）；移除「启动时立即同步」设置项

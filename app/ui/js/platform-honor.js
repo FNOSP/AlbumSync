@@ -112,8 +112,15 @@ PlatformUI.register("honor", {
     this._credFor = accountId;
     const acct = this._lastAcct || {};
     mount.innerHTML = `
-      <span class="k">荣耀账号</span><span>${esc(acct.username || "—")}</span>
-      <span class="k">登录方式</span><span>设备指纹直登（认证与安全页操作）</span>`;
+      <div class="card" id="cred-card">
+        <h2>账号与认证 <span class="hint">密码以密文保存在 NAS 本地（密钥文件 secret.key，均 chmod 600），提交后不再回显</span></h2>
+        <div class="form-grid">
+          <div class="field"><label>荣耀账号</label><input type="text" id="f-username" value="${esc(acct.username || "")}" placeholder="手机号">
+            <span class="tip">用于设备指纹直登；修改后会触发重新登录</span></div>
+          <div class="field"><label>密码</label><input type="password" id="f-password" placeholder="留空保持不变" autocomplete="current-password">
+            <span class="tip"><label style="font-weight:400"><input type="checkbox" id="f-password-clear" style="vertical-align:-2px"> 清除已保存的密码</label></span></div>
+        </div>
+      </div>`;
   },
 
   onConfigLoaded(c) {
@@ -122,11 +129,35 @@ PlatformUI.register("honor", {
       $("w-honor-user").value = c.username;
     }
     this._lastAcct = c || null;
+    // 账号设置页回填（T73.3：密码字段三态语义对齐华为/小米/iCloud）
+    if ($("f-username")) {
+      $("f-username").value = (c && c.username) || "";
+      $("f-password").value = "";
+      $("f-password-clear").checked = false;
+    }
   },
 
-  credentialPayload() { return null; },
+  credentialPayload() {
+    /* T73.3：三语义——勾选清除 → __clear__；留空 → 不含 password 键；
+     * 填值 → 新密码（后端 update_account 平台无关，直接支持）。 */
+    if (!$("f-username")) return null;
+    const payload = { username: $("f-username").value.trim() };
+    const pw = $("f-password") ? $("f-password").value : "";
+    if ($("f-password-clear") && $("f-password-clear").checked) payload.password = "__clear__";
+    else if (pw) payload.password = pw;
+    return payload;
+  },
 
-  applyCurlCopy() { /* cURL 导入 Phase 1 未启用（能力声明 False，卡片隐藏） */ },
+  applyCurlCopy() {
+    /* T73.4：cURL 导入卡文案（后端 import_session + auth/import-curl 已就绪；
+     * 极验/指纹失效环境的保底通道）。 */
+    if ($("curl-card-hint")) {
+      $("curl-card-hint").textContent = "从已登录荣耀云的浏览器复制登录请求 cURL";
+    }
+    if ($("curl-card-tip")) {
+      $("curl-card-tip").textContent = "Chrome/Edge 开发者工具 → Network → 任意 cloud.honor.com 请求 → 右键「Copy as cURL」→ 粘贴到下面 → 导入（需含 hc_CSRF_Token cookie）。导入后 daemon 约 15 秒内热重载。";
+    }
+  },
 });
 
 /* ---------- 荣耀登录交互（模块内自治，不外泄平台名） ---------- */
@@ -350,6 +381,7 @@ function honorRenderGalleryBadge(state) {
     authorized: '<span class="badge ok">图库已授权</span>',
     pending: '<span class="badge warn">图库待授权</span>',
     expired: '<span class="badge err">图库授权已失效</span>',
+    invalid: '<span class="badge err">图库授权已失效，请重新触发短信</span>',
     session_expired: '<span class="badge err">登录已过期，请重新导入 cURL</span>',
     none: '<span class="badge off">图库未授权</span>',
   };

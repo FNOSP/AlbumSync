@@ -731,14 +731,18 @@ class SchedulerManager:
 
         getter 组合：缓存命中直返 → miss 时（登录流程内）按需采集。
         注入失败静默（指纹缺失走极验 fallback，不影响既有路径）。
+        T73.5：白名单放开 huawei（T66.6 引擎侧 patch 0012 已就位，但
+        华为 strategy 此前从未接线——remoteLogin/cloudAuthLogin 恒带空
+        hwmeta，风控降信任触发 2FA 风暴；本注入补完欠账）。getter 类
+        通用化改名 _PlatformFingerprintGetter（逻辑零变化）。
         """
         strategy = getattr(rt, "strategy", None)
         if strategy is None or getattr(strategy, "_fingerprint_getter", None):
             return
-        if str(getattr(rt, "platform", "") or "") != "honor":
+        if str(getattr(rt, "platform", "") or "") not in ("honor", "huawei"):
             return
 
-        class _HonorFingerprintGetter:
+        class _PlatformFingerprintGetter:
             """缓存读 + invalidate/collect 委托（fingerprint_cache 单例）。"""
 
             def __init__(self, cache, idle_timeout: float, pkgvar: Path):
@@ -772,7 +776,7 @@ class SchedulerManager:
             cfg = self.app_config.load()
             timeout = float((cfg.get("settings") or {}).get(
                 "headless_idle_timeout_sec") or 300)
-            strategy._fingerprint_getter = _HonorFingerprintGetter(
+            strategy._fingerprint_getter = _PlatformFingerprintGetter(
                 cache, timeout, self.pkgvar)
         except Exception as exc:  # noqa: BLE001 - 注入失败走 fallback
             logger.info("fingerprint getter inject skipped: %s", exc)

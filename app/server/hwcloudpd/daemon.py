@@ -76,6 +76,11 @@ class SyncDaemon:
         self._credentials_rejected = False
         self._auto_relogin_blocked_until: float = 0.0
         self._auto_relogin_cooldown_sec = auto_relogin_cooldown_sec
+        # T73.6：2FA 风暴节流——热重载（stop/start 重建 daemon 实例）会清零
+        # 进程内退避计时 → 40 秒 5 轮「session expired → relogin → 2FA 发码」
+        # 循环（2026-12-26 NAS 实证）。退避起点改用 wall-clock（time.time()）
+        # 并从 health.json 恢复，跨实例重建有效；成功登录清零。
+        self._load_relogin_backoff()
         self._last_heartbeat_at: float | None = None
         self._last_sync_at: float | None = None
         self._last_full_scan_at: float = self._load_last_full_scan_at()
@@ -101,6 +106,64 @@ class SyncDaemon:
         except Exception:
             return 0.0
 
+    # T73.6：relogin 退避跨重启持久化（health.json 字段 relogin_blocked_until）
+    def _load_relogin_backoff(self) -> None:
+        """恢复上一次实例写入的 relogin 退避终点（wall-clock，秒）。"""
+        if not self.health_file.exists():
+            return
+        try:
+            data = json.loads(self.health_file.read_text(encoding="utf-8"))
+            until = float(data.get("relogin_blocked_until") or 0.0)
+        except Exception:
+            return
+        # 只恢复未来时刻（过去=已过期退避，无意义）
+        if until > time.time():
+            self._auto_relogin_blocked_until = until
+            logger.info(
+                "Restored auto-relogin backoff from health.json (blocked until %s)",
+                time.strftime("%H:%M:%S", time.localtime(until)),
+            )
+
+    def _persist_relogin_backoff(self) -> None:
+        """把当前退避终点写入 health.json（T73.6）。
+
+        退避字段已并入 write_health 的 payload（统一原子写，防双写竞争）；
+        本方法只负责触发一次带退避字段的落盘（read-modify-write 保留
+        其他字段，供退避变化但尚未走 write_health 的时点使用）。失败仅
+        告警不阻断。
+        """
+        try:
+            data: dict[str, Any] = {}
+            if self.health_file.exists():
+                try:
+                    data = json.loads(self.health_file.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {}
+            data["relogin_blocked_until"] = self._auto_relogin_blocked_until or None
+            self.health_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.health_file.with_name(f".health.{os.getpid()}.tmp")
+            tmp.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, self.health_file)
+        except Exception:
+            logger.debug("persist relogin backoff failed", exc_info=True)
+
+    def _has_pending_2fa(self) -> bool:
+        """T73.6：是否存在挂起的 2FA 挑战（等待用户输码）。
+
+        pending 期间不重复触发静默重登/Tier-2 unlock（用户已在输码流程中，
+        重入只会叠发验证码——21:02 NAS 实证 40s 内 5 轮）。
+        """
+        loader = getattr(self.authenticator, "_load_pending_2fa", None)
+        if loader is None:
+            return False
+        try:
+            return loader() is not None
+        except Exception:
+            return False
+
     def request_stop(self) -> None:
         """Signal all daemon loops to shut down gracefully."""
         self._stop_event.set()
@@ -119,6 +182,9 @@ class SyncDaemon:
             "last_error": self._last_error,
             "last_report": self._last_report.summary_text() if self._last_report else None,
             "updated_at": time.time(),
+            # T73.6：relogin 退避终点（wall-clock 秒；None=无退避）——
+            # 随 health 统一落盘，热重载重建实例时恢复（风暴根因闭环）
+            "relogin_blocked_until": self._auto_relogin_blocked_until or None,
         }
         tmp = self.health_file.with_name(f".health.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -210,7 +276,9 @@ class SyncDaemon:
             self.authenticator is None
             or not getattr(self.authenticator, "can_attempt_login", self.authenticator.has_credentials)
             or self._credentials_rejected
-            or time.monotonic() < self._auto_relogin_blocked_until
+            or time.time() < self._auto_relogin_blocked_until
+            # T73.6：挂起 2FA（等用户输码）期间不重入——重登只会叠发验证码
+            or self._has_pending_2fa()
         ):
             return False
 
@@ -227,6 +295,10 @@ class SyncDaemon:
             self._last_error = ""
             self._auth_ready_event.set()
             self.notifier.reset_auth_cooldown()
+            # T73.6：成功登录 → 清退避（含持久化，防旧终点残留拦新会话）
+            if self._auto_relogin_blocked_until:
+                self._auto_relogin_blocked_until = 0.0
+                self._persist_relogin_backoff()
             self.write_health()
             logger.info("Silent auto-relogin succeeded; session restored.")
             return True
@@ -239,7 +311,11 @@ class SyncDaemon:
             )
             return False
         except TwoFactorRequiredError as exc:
-            self._auto_relogin_blocked_until = time.monotonic() + self._auto_relogin_cooldown_sec
+            # T73.6：wall-clock 退避（time.time）+ 持久化——热重载重建实例后
+            # 依然有效（进程内 monotonic 会被清零，风暴复燃根因）
+            self._auto_relogin_blocked_until = (
+                time.time() + self._auto_relogin_cooldown_sec)
+            self._persist_relogin_backoff()
             await self._handle_auth_expired(
                 str(exc),
                 notify_title=f"{self.platform_label}需要二次验证",
@@ -247,7 +323,9 @@ class SyncDaemon:
             )
             return False
         except CaptchaRequiredError as exc:
-            self._auto_relogin_blocked_until = time.monotonic() + self._auto_relogin_cooldown_sec
+            self._auto_relogin_blocked_until = (
+                time.time() + self._auto_relogin_cooldown_sec)
+            self._persist_relogin_backoff()
             await self._handle_auth_expired(
                 str(exc),
                 notify_title=f"{self.platform_label}触发人机验证",
@@ -255,7 +333,9 @@ class SyncDaemon:
             )
             return False
         except Exception as exc:
-            self._auto_relogin_blocked_until = time.monotonic() + min(300.0, self._auto_relogin_cooldown_sec)
+            self._auto_relogin_blocked_until = (
+                time.time() + min(300.0, self._auto_relogin_cooldown_sec))
+            self._persist_relogin_backoff()
             await self._handle_auth_expired(f"静默自动登录失败: {exc}")
             return False
 
@@ -266,7 +346,10 @@ class SyncDaemon:
             reloaded = self.auth_manager.load_or_reload()
             if reloaded:
                 logger.info("Detected updated credentials on disk; validating session...")
-                self._auto_relogin_blocked_until = 0.0
+                # T73.6：凭据更新清退避需同步持久化（防旧终点跨重启残留）
+                if self._auto_relogin_blocked_until:
+                    self._auto_relogin_blocked_until = 0.0
+                    self._persist_relogin_backoff()
             await asyncio.to_thread(self.client.heartbeat_check)
             self._auth_valid = True
             self._last_heartbeat_at = time.time()
@@ -291,7 +374,7 @@ class SyncDaemon:
                 self._auth_ready_event.clear()
                 self.write_health()
                 return False
-            if time.monotonic() < self._auto_relogin_blocked_until:
+            if time.time() < self._auto_relogin_blocked_until:
                 # Notification already dispatched inside _try_silent_auto_relogin().
                 return False
             await self._handle_auth_expired(str(exc))
